@@ -1,0 +1,7 @@
+bugs/
+app.js
+index.js
+server1.js
+node_modules/
+.env
+*.json

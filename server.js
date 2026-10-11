@@ -1,0 +1,694 @@
+import { serve } from '@hono/node-server';
+import { Hono } from 'hono';
+import { chromium } from 'playwright';
+import { Parser } from 'json2csv';
+import dotenv from 'dotenv';
+import { resolveCompanySlug, getRoleKeywords, filterRelevantCandidates } from './resolveCompany.js';
+import { clearCurrent, getExisting, saveContact, hasChanged, linkedinIdFromUrl } from './db.js';
+import { registerMailMergeRoutes, navHtml, NAV_CSS } from './mailMerge.js';
+
+dotenv.config();
+const app = new Hono();
+
+// ==================== CONFIGURATION ZONE ====================
+// Chrome must already be running via start-chrome.bat (remote debugging on this port)
+const CDP_URL = 'http://127.0.0.1:9222';
+const SEARCH_KEYWORDS = encodeURIComponent('"HR Manager" OR "Talent Acquisition" OR "Recruiter"');
+const MAX_PER_COMPANY = 40;
+// true: if the LLM check can't confirm a company, use the typed name as the slug (like the old script).
+// false: skip that company instead.
+const FALLBACK_TO_TYPED_SLUG = true;
+// false: people already in the database under the same company are skipped WITHOUT opening their profile.
+// true:  their profile is opened and emails re-read, and the row is only updated if something changed
+//        (slower, and may use SalesQL credits, but catches changed emails).
+const RECHECK_EXISTING = false;
+
+// Roles shown in the dropdown. The first entry means "HR contacts only" (old behaviour).
+// The user can also pick "Other..." and type any role.
+const NO_ROLE = 'None (HR only)';
+const OTHER_ROLE = 'Other...';
+const ROLES = [
+    NO_ROLE,
+    'AI Scientist',
+    'Machine Learning Engineer',
+    'Data Scientist',
+    'Data Engineer',
+    'Software Engineer',
+    'DevOps Engineer',
+    'Cybersecurity Engineer',
+    'Product Manager',
+    'UX Designer',
+    'Sales Manager',
+    'Marketing Manager',
+    'Finance Manager',
+    'Operations Manager',
+    OTHER_ROLE,
+];
+
+// People are found through LinkedIn's people search filtered to the company (currentCompany=<id>).
+// The company "People" tab is not used: LinkedIn's newer UI drops its ?keywords= filter and uses
+// auto-generated class names, so results are read generically from /in/ links instead.
+const MAX_SEARCH_PAGES = 100;
+
+// SalesQL selectors: inspect the extension UI on a LinkedIn profile and adjust these.
+// Playwright pierces open shadow DOM with plain CSS selectors.
+// NOTE: the long class names in SalesQL (e.g. _3gSLY11QrL7FNsZevEwV) are auto-generated and can change,
+// so we only use the stable ones: "sql-button", "contact-value", "value", "tag-text", plus the button text.
+// The floating SalesQL handle on the right edge of the LinkedIn page. Clicking it opens the full sidebar.
+// "data-v-step=0" plus the SalesQL logo image is stable; the long generated class names are not.
+const SALESQL_LAUNCHER = "[data-v-step='0']:has(img[alt='SalesQL'])";
+const SALESQL_REVEAL_BUTTON = "button.sql-button--primary:has-text('Reveal Info')";
+// Link to the person's LinkedIn profile inside the revealed SalesQL card. The name sits two levels
+// above it, next to the headline. (innerText skips SalesQL's hidden tooltip duplicate of the name.)
+const SALESQL_PROFILE_LINK = "a[target='_blank'][href*='linkedin.com/in/']";
+const SALESQL_CONTACT_ROW = ".contact-value";
+const SALESQL_VALUE = ".value";
+const SALESQL_TAG = ".tag-text";
+const SALESQL_VERIFY_ICON = ".sql-verification-icon";
+// After "Reveal Info": max wait for the first email, then max extra wait for the remaining rows.
+const SALESQL_FETCH_TIMEOUT_MS = 30000;
+const SALESQL_SETTLE_MS = 15000;
+// Shown by SalesQL once a reveal is complete ("Added to My First Folder").
+const SALESQL_DONE_TEXT = /Added to /i;
+// ============================================================
+
+let globalExtractionResults = [];
+let isRunning = false;
+
+// "Mail merge" tab (see mailMerge.js). It reuses the role list, minus the "HR only" entry.
+registerMailMergeRoutes(app, { roles: ROLES.filter((r) => r !== NO_ROLE && r !== OTHER_ROLE), otherRole: OTHER_ROLE });
+
+// ---------- People list helpers (list tab) ----------
+
+// LinkedIn's numeric company id, read from the "See all employees" style links on the company page.
+async function getCompanyId(listPage, slug) {
+    await listPage.goto(`https://www.linkedin.com/company/${slug}/`, { waitUntil: 'domcontentloaded' });
+    await listPage.waitForTimeout(Math.random() * 2000 + 3000);
+    return listPage.evaluate(() => {
+        for (const a of document.querySelectorAll('a[href*="currentCompany"]')) {
+            const m = decodeURIComponent(a.href).match(/currentCompany=\["?(\d+)/);
+            if (m) return m[1];
+        }
+        return null;
+    });
+}
+
+// `keywords` must already be URI-encoded.
+async function openSearchPage(listPage, companyId, keywords, pageNum) {
+    const company = encodeURIComponent(JSON.stringify([companyId]));
+    const url = `https://www.linkedin.com/search/results/people/?keywords=${keywords}&currentCompany=${company}&origin=FACETED_SEARCH&page=${pageNum}`;
+    await listPage.goto(url, { waitUntil: 'domcontentloaded' });
+    await listPage.waitForTimeout(Math.random() * 3000 + 3000);
+    // Results lazy-render as you scroll
+    for (let i = 0; i < 3; i++) {
+        await listPage.mouse.wheel(0, 1500);
+        await listPage.waitForTimeout(800);
+    }
+}
+
+async function hasResults(listPage) {
+    return (await listPage.locator('main a[href*="/in/"]').count()) > 0;
+}
+
+// Returns candidates from the result cards currently on the page that we have not seen yet.
+// `text` (card text: name, headline, location) is used by the LLM relevance filter.
+async function collectNewCandidates(listPage, seen) {
+    const cards = await listPage.evaluate(() => {
+        const profileUrl = (a) => a.href.split('?')[0];
+        const out = [];
+        const done = new Set();
+        for (const a of document.querySelectorAll('main a[href*="/in/"]')) {
+            const url = profileUrl(a);
+            if (done.has(url)) continue;
+            // The card is the largest ancestor that still links to only this one person.
+            let card = a;
+            while (
+                card.parentElement &&
+                card.parentElement.tagName !== 'MAIN' &&
+                new Set([...card.parentElement.querySelectorAll('a[href*="/in/"]')].map(profileUrl)).size === 1
+            ) {
+                card = card.parentElement;
+            }
+            const lines = card.innerText.split('\n').map((s) => s.trim()).filter(Boolean);
+            // Name-only fragments are "mutual connection" links inside another person's card.
+            if (lines.length < 3 || /mutual connection/i.test(lines[0])) continue;
+            done.add(url);
+            out.push({ url, lines });
+        }
+        return out;
+    });
+
+    const fresh = [];
+    for (const { url, lines } of cards) {
+        if (seen.has(url)) continue;
+        seen.add(url);
+        const name = lines[0].replace(/\s*[•·]\s*(1st|2nd|3rd\+?).*$/i, '').trim() || 'Unknown Lead';
+        if (name.toLowerCase().includes('linkedin member')) continue; // hidden/out-of-network profile
+        const id = linkedinIdFromUrl(url);
+        if (!id) continue;
+        fresh.push({ name, url, id, text: lines.join(' | ').slice(0, 300) });
+    }
+    return fresh;
+}
+
+// ---------- Per-contact extraction (profile tab) ----------
+
+// Opens one profile in `p`, reveals SalesQL emails, and returns a result row (or null if skipped).
+async function extractContact(p, candidateName, fullProfileUrl, company) {
+    await p.goto(fullProfileUrl, { waitUntil: 'domcontentloaded' });
+    await p.waitForTimeout(Math.random() * 4000 + 4000);
+
+    const revealBtn = p.locator(SALESQL_REVEAL_BUTTON).first();
+    const revealedProbe = p
+        .locator(`${SALESQL_CONTACT_ROW} ${SALESQL_VALUE}`)
+        .filter({ hasText: '@' })
+        .first();
+
+    // Step 1: open the SalesQL sidebar by clicking its floating handle.
+    // On every new profile page the extension loads collapsed, so we must always click it.
+    const launcher = p.locator(SALESQL_LAUNCHER).first();
+    try {
+        await launcher.waitFor({ state: 'visible', timeout: 20000 });
+    } catch {
+        console.log(`SalesQL extension did not load for ${candidateName}, skipping.`);
+        return null;
+    }
+
+    try {
+        await launcher.click();
+        // Confirm the sidebar actually opened
+        await Promise.race([
+            revealBtn.waitFor({ state: 'visible', timeout: 10000 }),
+            revealedProbe.waitFor({ state: 'visible', timeout: 10000 }),
+        ]);
+    } catch {
+        console.log(`SalesQL sidebar did not open for ${candidateName}, retrying...`);
+        // Retry: the extension may have re-mounted its DOM
+        try {
+            const retryLauncher = p.locator(SALESQL_LAUNCHER).first();
+            await retryLauncher.waitFor({ state: 'visible', timeout: 10000 });
+            await retryLauncher.click();
+            await Promise.race([
+                revealBtn.waitFor({ state: 'visible', timeout: 10000 }),
+                revealedProbe.waitFor({ state: 'visible', timeout: 10000 }),
+            ]);
+        } catch {
+            console.log(`SalesQL sidebar failed after retry for ${candidateName}, skipping.`);
+            return null;
+        }
+    }
+
+    // Step 2: click "Reveal Info & Add". If this contact was revealed before,
+    // the button may be gone and the emails are already shown, so we skip the click.
+    try {
+        await revealBtn.waitFor({ state: 'visible', timeout: 8000 });
+        await revealBtn.click();
+    } catch {
+        console.log(`No reveal button for ${candidateName}, checking for already-revealed emails...`);
+    }
+
+    // SalesQL fetches the data after the click; masked placeholders (j***@...) are not real emails yet.
+    const rows = p.locator(SALESQL_CONTACT_ROW).filter({ hasText: /^[^*]*@[^*]*$/ });
+    try {
+        await rows.first().waitFor({ state: 'visible', timeout: SALESQL_FETCH_TIMEOUT_MS });
+    } catch {
+        console.log(`SalesQL showed no email for ${candidateName} (${company}) within ${SALESQL_FETCH_TIMEOUT_MS / 1000}s, skipping.`);
+        return null;
+    }
+    // More rows (Work + Direct) can keep arriving. SalesQL shows "Added to <folder>" once the reveal is
+    // complete; until then, keep waiting for the row count to stay unchanged for a while.
+    const revealDone = p.getByText(SALESQL_DONE_TEXT).first();
+    let lastCount = await rows.count();
+    let stableFor = 0;
+    for (let waited = 0; waited < SALESQL_SETTLE_MS; waited += 500) {
+        const done = await revealDone.isVisible().catch(() => false);
+        if (stableFor >= (done ? 1000 : 3000)) break;
+        await p.waitForTimeout(500);
+        const n = await rows.count();
+        stableFor = n === lastCount ? stableFor + 500 : 0;
+        lastCount = n;
+    }
+
+    // Read every email row (a person can have Work + Personal emails)
+    const rowCount = await rows.count();
+    const emails = [];
+    for (let i = 0; i < rowCount; i++) {
+        const row = rows.nth(i);
+        const email = (await row.locator(SALESQL_VALUE).first().innerText()).trim();
+        const tag = (await row.locator(SALESQL_TAG).first().innerText().catch(() => '')).trim();
+        const iconClass = (await row.locator(SALESQL_VERIFY_ICON).first().getAttribute('class').catch(() => '')) || '';
+        const verified = iconClass.includes('error') ? 'unverified' : 'verified';
+        emails.push({ email, tag, verified });
+    }
+
+    if (emails.length === 0) {
+        console.log(`No emails read for ${candidateName} (${company}), skipping.`);
+        return null;
+    }
+
+    // Resolve the person's name: SalesQL card first, then LinkedIn's own page heading,
+    // then whatever the people-list card gave us.
+    let fullName = '';
+    try {
+        const link = p.locator(SALESQL_PROFILE_LINK).filter({ has: p.locator('img') }).first();
+        const cardText = await link.locator('xpath=../..').innerText({ timeout: 3000 });
+        fullName = cardText.split('\n').map((s) => s.trim()).filter(Boolean)[0] || '';
+    } catch { }
+    if (!fullName) {
+        try {
+            fullName = (await p.locator('h1').first().innerText({ timeout: 3000 })).trim();
+        } catch { }
+    }
+    if (!fullName || fullName === 'Unknown Lead') fullName = candidateName;
+
+    // Prefer the Work email as primary
+    const primary = emails.find((e) => e.tag.toLowerCase() === 'work') || emails[0];
+
+    return {
+        Company: company.toUpperCase(),
+        FullName: fullName.trim(),
+        LinkedInProfile: fullProfileUrl,
+        EmailAddress: primary.email,
+        EmailType: primary.tag,
+        EmailStatus: primary.verified,
+        AllEmails: emails.map((e) => `${e.email} (${e.tag || 'n/a'})`).join('; '),
+    };
+}
+
+// ---------- One extraction phase for one company ----------
+// Runs the same loop as before (visible cards first, "Show more results" only when they run out,
+// quota counts only successful extractions) against a given People-tab search.
+//   category: 'HR' or 'Relevant'
+//   role:     the role the user picked (stored with the contact)
+//   keywordsParam: already URL-encoded LinkedIn keywords for the People tab
+//   useRelevanceFilter: true -> the LLM drops people who are not relevant to the role (and HR people)
+//   handledIds: ids already extracted/handled for this company in an earlier phase (never repeated)
+// Returns how many contacts were successfully extracted/updated.
+async function runPhase({ page, profilePage, company, resolved, category, role, keywordVariants, quota, useRelevanceFilter, handledIds }) {
+    if (quota <= 0) return 0;
+    const label = `${company} [${category}]`;
+
+    await page.bringToFront();
+    // keywordVariants goes from the longest query to shorter ones; a long OR query can return nothing.
+    let keywords = null;
+    for (let v = 0; v < keywordVariants.length; v++) {
+        await openSearchPage(page, resolved.companyId, keywordVariants[v], 1);
+        if (await hasResults(page)) {
+            keywords = keywordVariants[v];
+            break;
+        }
+        if (v < keywordVariants.length - 1) console.log(`${label}: no results for this query, retrying with fewer titles...`);
+    }
+    if (!keywords) {
+        console.log(`${label}: LinkedIn search returned no people. Got 0/${quota}.`);
+        return 0;
+    }
+
+    const seen = new Set();
+    let pageNum = 1;
+    let successCount = 0;
+    let processed = 0;
+    let skipped = 0;
+
+    while (successCount < quota) {
+        await page.bringToFront();
+        let batch = await collectNewCandidates(page, seen);
+
+        if (batch.length === 0) {
+            if (pageNum >= MAX_SEARCH_PAGES) {
+                console.log(`${label}: reached the last search page. Got ${successCount}/${quota}.`);
+                break;
+            }
+            pageNum++;
+            console.log(`${label}: page used up (${successCount}/${quota}), opening results page ${pageNum}...`);
+            await openSearchPage(page, resolved.companyId, keywords, pageNum);
+            if (!(await hasResults(page))) {
+                console.log(`${label}: no more profiles available. Got ${successCount}/${quota}.`);
+                break;
+            }
+            continue;
+        }
+
+        // Never repeat someone already handled in an earlier phase for this company
+        batch = batch.filter((b) => !handledIds.has(b.id));
+
+        // Relevant phase: let the LLM keep only on-role, non-HR people
+        if (useRelevanceFilter && batch.length > 0) {
+            batch = await filterRelevantCandidates(role, batch);
+        }
+        if (batch.length === 0) continue; // nothing usable in this batch; loop will expand the list
+
+        // Which of these people are already in the database?
+        let existing = new Map();
+        try {
+            existing = await getExisting(batch.map((b) => b.id));
+        } catch (dbErr) {
+            console.error(`DB: ${dbErr.message} (treating this batch as new)`);
+        }
+        console.log(`${label}: ${batch.length} candidate(s) in view (${existing.size} already in database)`);
+        for (const { name: candidateName, url: fullProfileUrl, id } of batch) {
+            if (successCount >= quota) break;
+
+            const known = existing.get(id);
+            // Already stored under this company: skip without opening the profile.
+            // Skipped people do NOT count toward the quota, so the loop keeps going for new ones.
+            if (known && known.company_slug === resolved.slug && !RECHECK_EXISTING) {
+                skipped++;
+                handledIds.add(id);
+                console.log(`${label}: ${candidateName} already in database, skipping (${skipped} skipped so far).`);
+                continue;
+            }
+
+            processed++;
+            try {
+                await profilePage.bringToFront();
+                const row = await extractContact(profilePage, candidateName, fullProfileUrl, company);
+                if (row) {
+                    row.LinkedInId = id;
+                    row.CompanySlug = resolved.slug;
+                    row.Category = category;
+                    row.Role = category === 'Relevant' ? role : '';
+                    handledIds.add(id);
+                    if (known && !hasChanged(known, row)) {
+                        skipped++;
+                        console.log(`${label}: ${candidateName} unchanged, skipping (${skipped} skipped so far).`);
+                    } else {
+                        await saveContact(row); // new or changed: upsert into total + current
+                        globalExtractionResults.push(row);
+                        successCount++;
+                        console.log(`${label}: ${known ? 'updated' : 'extracted'} ${successCount}/${quota} (${processed} opened, ${skipped} skipped)`);
+                    }
+                }
+            } catch (leadErr) {
+                console.error(`Error on ${candidateName} (${label}):`, leadErr.message);
+            }
+            // Pause between contacts within the same company
+            await profilePage.waitForTimeout(Math.random() * 7000 + 8000);
+        }
+    }
+    return successCount;
+}
+
+app.get('/', (c) => {
+    return c.html(`
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>SalesQL Automation Hub</title>
+        <style>
+            ${NAV_CSS}
+            body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; line-height: 1.6; }
+            .card { border: 1px solid #e0e0e0; padding: 30px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); }
+            button { background: #0073b1; color: white; border: none; padding: 12px 24px; font-size: 16px; border-radius: 4px; cursor: pointer; width: 100%; font-weight: bold; }
+            button:hover { background: #005582; }
+            button:disabled { background: #999; cursor: not-allowed; }
+            textarea { width: 100%; height: 100px; margin-bottom: 20px; padding: 10px; border-radius: 4px; border: 1px solid #ccc; font-family: monospace; }
+            select, input[type=text] { width: 100%; padding: 10px; margin-bottom: 20px; border-radius: 4px; border: 1px solid #ccc; font-size: 15px; box-sizing: border-box; }
+            #status { margin-top: 20px; padding: 15px; border-radius: 4px; display: none; font-weight: bold; }
+            .loading { background: #e1f5fe; color: #0288d1; }
+            .split { background: #f5f5f5; border-radius: 4px; padding: 10px 14px; margin-bottom: 20px; font-size: 14px; }
+            .success-box { background: #e8f5e9; color: #2e7d32; display: flex; flex-direction: column; gap: 10px; padding: 15px; border-radius: 4px; margin-top: 20px; }
+            .download-btn { background: #2e7d32; text-decoration: none; text-align: center; color: white; padding: 10px; border-radius: 4px; font-weight: bold; display: inline-block; }
+        </style>
+    </head>
+    <body>
+        ${navHtml('extract')}
+        <div class="card">
+            <h2>🏢 SalesQL HR Lead Extractor</h2>
+            <p>Make sure the Chrome started by <code>start-chrome.bat</code> is open and logged in. Enter company slugs, then run.</p>
+
+            <label><strong>Target Company Slugs:</strong></label>
+            <textarea id="companies">google, microsoft, stripe, airbnb, meta</textarea>
+
+            <label><strong>Role you are targeting:</strong></label>
+            <select id="role" onchange="onRoleChange()"></select>
+            <input id="customRole" type="text" placeholder="Type the role (e.g. Robotics Engineer)" style="display:none;">
+
+            <label><strong>Contacts per company:</strong> <span id="perCompanyVal">1</span></label>
+            <input id="perCompany" type="range" min="1" max="${MAX_PER_COMPANY}" value="1" style="width:100%; margin-bottom:20px;"
+                   oninput="onTotalChange()">
+
+            <div id="hrBlock">
+                <label><strong>Of those, HR contacts:</strong> <span id="hrCountVal">1</span></label>
+                <input id="hrCount" type="range" min="0" max="1" value="1" style="width:100%; margin-bottom:10px;"
+                       oninput="updateSplit()">
+                <div class="split" id="splitText"></div>
+            </div>
+
+            <button id="runBtn" onclick="triggerAutomation()">🚀 Launch Extraction Loop</button>
+            <div id="status" class="loading">⚙️ Running in your open Chrome window...</div>
+
+            <div id="downloadArea" style="display:none;" class="success-box">
+                <span id="doneMsg">🎉 Extraction completed!</span>
+                <a href="/download-csv" class="download-btn">📥 Download Final Company CSV</a>
+            </div>
+        </div>
+
+        <script>
+            var ROLES = ${JSON.stringify(ROLES)};
+            var NO_ROLE = ${JSON.stringify(NO_ROLE)};
+            var OTHER_ROLE = ${JSON.stringify(OTHER_ROLE)};
+
+            var roleSel = document.getElementById('role');
+            ROLES.forEach(function (r) {
+                var o = document.createElement('option');
+                o.value = r; o.textContent = r;
+                roleSel.appendChild(o);
+            });
+
+            function currentRole() {
+                var r = roleSel.value;
+                if (r === OTHER_ROLE) return document.getElementById('customRole').value.trim();
+                return r === NO_ROLE ? '' : r;
+            }
+
+            function onRoleChange() {
+                document.getElementById('customRole').style.display = roleSel.value === OTHER_ROLE ? 'block' : 'none';
+                // HR-only: every contact is HR, no split needed
+                document.getElementById('hrBlock').style.display = roleSel.value === NO_ROLE ? 'none' : 'block';
+                updateSplit();
+            }
+
+            function onTotalChange() {
+                var total = parseInt(document.getElementById('perCompany').value, 10);
+                document.getElementById('perCompanyVal').innerText = total;
+                var hr = document.getElementById('hrCount');
+                var prevMax = parseInt(hr.max, 10);
+                var wasAll = parseInt(hr.value, 10) >= prevMax; // keep "all HR" when it was all HR
+                hr.max = total;
+                if (wasAll || parseInt(hr.value, 10) > total) hr.value = total;
+                updateSplit();
+            }
+
+            function hrNow() {
+                var total = parseInt(document.getElementById('perCompany').value, 10);
+                if (roleSel.value === NO_ROLE) return total;
+                return Math.min(parseInt(document.getElementById('hrCount').value, 10), total);
+            }
+
+            function updateSplit() {
+                var total = parseInt(document.getElementById('perCompany').value, 10);
+                var hr = hrNow();
+                document.getElementById('hrCountVal').innerText = hr;
+                document.getElementById('splitText').innerText =
+                    hr + ' HR contact(s) + ' + (total - hr) + ' ' + (currentRole() || 'role-relevant') + ' contact(s) per company';
+            }
+            document.getElementById('customRole').addEventListener('input', updateSplit);
+            onRoleChange();
+
+            async function triggerAutomation() {
+                var companies = document.getElementById('companies').value;
+                var role = currentRole();
+                var total = parseInt(document.getElementById('perCompany').value, 10);
+                var hr = hrNow();
+                if (roleSel.value === OTHER_ROLE && !role) { alert('Please type the role.'); return; }
+                if (roleSel.value === NO_ROLE) { role = ''; hr = total; }
+
+                document.getElementById('runBtn').disabled = true;
+                document.getElementById('status').style.display = 'block';
+                document.getElementById('downloadArea').style.display = 'none';
+
+                try {
+                    const response = await fetch('/run', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            companies: companies.split(',').map(c => c.trim()).filter(Boolean),
+                            perCompany: total,
+                            hrCount: hr,
+                            role: role
+                        })
+                    });
+                    const data = await response.json();
+                    if (data.success) {
+                        document.getElementById('doneMsg').innerText = '🎉 Done: ' + data.count + ' lead(s) extracted (' + data.hr + ' HR, ' + data.relevant + ' relevant).';
+                        document.getElementById('downloadArea').style.display = 'flex';
+                    } else {
+                        alert(data.error || 'Extraction failed.');
+                    }
+                } catch (e) {
+                    alert('Request failed: ' + e.message);
+                } finally {
+                    document.getElementById('status').style.display = 'none';
+                    document.getElementById('runBtn').disabled = false;
+                }
+            }
+        </script>
+    </body>
+    </html>
+  `);
+});
+
+app.post('/run', async (c) => {
+    if (isRunning) return c.json({ success: false, error: 'A run is already in progress.' }, 409);
+
+    const body = await c.req.json();
+    const targetCompanies = body.companies || [];
+    const perCompany = Math.min(Math.max(parseInt(body.perCompany, 10) || 1, 1), MAX_PER_COMPANY);
+    const role = String(body.role || '').trim();
+    // No role chosen -> everything is HR (old behaviour). Otherwise split the quota.
+    let hrQuota = role ? parseInt(body.hrCount, 10) : perCompany;
+    if (Number.isNaN(hrQuota)) hrQuota = perCompany;
+    hrQuota = Math.min(Math.max(hrQuota, 0), perCompany);
+    const relevantQuota = role ? perCompany - hrQuota : 0;
+
+    globalExtractionResults = [];
+    isRunning = true;
+
+    let browser;
+    let page; // "list tab": company search + people list, stays on the people page
+    let profilePage; // "profile tab": opens each profile for SalesQL
+    try {
+        // "current" table only ever holds the contacts from this run
+        try {
+            await clearCurrent();
+        } catch (dbErr) {
+            console.error(`DB: ${dbErr.message} (continuing; "current" table may contain old rows)`);
+        }
+
+        // Titles to search for the chosen role (one LLM call, never throws; falls back to the role name)
+        // Longest query first, then shorter ones in case LinkedIn rejects it (see runPhase).
+        let roleKeywordVariants = [];
+        if (relevantQuota > 0) {
+            const titles = await getRoleKeywords(role);
+            const build = (n) => encodeURIComponent(titles.slice(0, n).map((t) => `"${t}"`).join(' OR '));
+            roleKeywordVariants = [...new Set([build(6), build(4), build(2)])];
+        }
+        console.log(`Plan per company: ${hrQuota} HR + ${relevantQuota} relevant${role ? ` (role: ${role})` : ''}`);
+
+        console.log('🔌 Attaching to your running Chrome over CDP...');
+        browser = await chromium.connectOverCDP(CDP_URL);
+
+        // Reuse Chrome's existing default context: it holds your logins and extensions.
+        const context = browser.contexts()[0];
+        page = await context.newPage();
+        profilePage = await context.newPage();
+
+        for (const company of targetCompanies) {
+            await page.bringToFront();
+            // Ask the LLM to find the legit company page. If that can't be done for any reason
+            // (Gemini down, no search results, no confident match), fall back to the old behaviour:
+            // use the typed name directly as the LinkedIn company slug.
+            let resolved = null;
+            try {
+                resolved = await resolveCompanySlug(page, company);
+            } catch (resolveErr) {
+                console.error(`Company verification failed for "${company}": ${resolveErr.message}`);
+            }
+            if (!resolved) {
+                if (!FALLBACK_TO_TYPED_SLUG) {
+                    console.log(`Could not identify "${company}", skipping.`);
+                    continue;
+                }
+                const fallbackSlug = company.trim().toLowerCase().replace(/\s+/g, '-');
+                console.log(`Using typed name as slug for "${company}" -> ${fallbackSlug}`);
+                resolved = { slug: fallbackSlug, reason: 'fallback to typed name' };
+            }
+
+            try {
+                resolved.companyId = await getCompanyId(page, resolved.slug);
+            } catch (idErr) {
+                console.error(`Could not open the company page for "${company}": ${idErr.message}`);
+            }
+            if (!resolved.companyId) {
+                console.log(`Could not find LinkedIn's company id for "${company}" (${resolved.slug}), skipping.`);
+                continue;
+            }
+            console.log(`${company}: company id ${resolved.companyId}`);
+
+            const handledIds = new Set(); // people already dealt with for this company (shared by both phases)
+
+            // Phase 1: HR contacts (default)
+            try {
+                await runPhase({
+                    page, profilePage, company, resolved, role,
+                    category: 'HR',
+                    keywordVariants: [SEARCH_KEYWORDS],
+                    quota: hrQuota,
+                    useRelevanceFilter: false,
+                    handledIds,
+                });
+            } catch (err) {
+                console.error(`Error processing HR contacts for ${company}:`, err.message);
+            }
+
+            // Phase 2: role-relevant, non-HR contacts
+            if (relevantQuota > 0) {
+                if (hrQuota > 0) await page.waitForTimeout(Math.random() * 5000 + 5000);
+                try {
+                    await runPhase({
+                        page, profilePage, company, resolved, role,
+                        category: 'Relevant',
+                        keywordVariants: roleKeywordVariants,
+                        quota: relevantQuota,
+                        useRelevanceFilter: true,
+                        handledIds,
+                    });
+                } catch (err) {
+                    console.error(`Error processing relevant contacts for ${company}:`, err.message);
+                }
+            }
+
+            await page.waitForTimeout(Math.random() * 10000 + 15000);
+        }
+
+        const hrDone = globalExtractionResults.filter((r) => r.Category === 'HR').length;
+        return c.json({
+            success: true,
+            count: globalExtractionResults.length,
+            hr: hrDone,
+            relevant: globalExtractionResults.length - hrDone,
+        });
+    } catch (err) {
+        console.error('Fatal error:', err.message);
+        return c.json(
+            { success: false, error: `Could not run. Is Chrome open via start-chrome.bat? (${err.message})` },
+            500
+        );
+    } finally {
+        isRunning = false;
+        // Close only the tabs we opened; leave your Chrome running.
+        try { if (profilePage) await profilePage.close(); } catch { }
+        try { if (page) await page.close(); } catch { }
+        // Disconnect Playwright without shutting down Chrome.
+        try { if (browser) await browser.close(); } catch { }
+    }
+});
+
+app.get('/download-csv', (c) => {
+    if (globalExtractionResults.length === 0) return c.text('No data available to download.', 400);
+
+    try {
+        const parser = new Parser({ fields: ['Company', 'Category', 'Role', 'FullName', 'LinkedInProfile', 'EmailAddress', 'EmailType', 'EmailStatus', 'AllEmails'] });
+        const csvData = parser.parse(globalExtractionResults);
+
+        c.header('Content-Type', 'text/csv');
+        c.header('Content-Disposition', 'attachment; filename=extracted_hr_decision_makers.csv');
+        return c.text(csvData);
+    } catch (err) {
+        return c.text('Failed to build CSV file.', 500);
+    }
+});
+
+console.log('🌐 Local Web App active at: http://localhost:3000');
+serve({ fetch: app.fetch, port: 3000 });
