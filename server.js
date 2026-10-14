@@ -6,6 +6,7 @@ import dotenv from 'dotenv';
 import { resolveCompanySlug, getRoleKeywords, filterRelevantCandidates } from './resolveCompany.js';
 import { clearCurrent, getExisting, saveContact, hasChanged, linkedinIdFromUrl } from './db.js';
 import { registerMailMergeRoutes, navHtml, NAV_CSS } from './mailMerge.js';
+import { checkModels } from './llm.js';
 
 dotenv.config();
 const app = new Hono();
@@ -50,6 +51,34 @@ const ROLES = [
 // auto-generated class names, so results are read generically from /in/ links instead.
 const MAX_SEARCH_PAGES = 100;
 
+// LinkedIn location filters (geoUrn ids). LinkedIn search cannot exclude a country, so "foreign" means
+// the main hiring countries outside India.
+const GEO_FILTERS = {
+    india: { label: 'India', ids: ['102713980'] },
+    foreign: {
+        label: 'Non-India',
+        ids: [
+            '103644278', // United States
+            '101165590', // United Kingdom
+            '101174742', // Canada
+            '101282230', // Germany
+            '101452733', // Australia
+            '102454443', // Singapore
+            '104305776', // United Arab Emirates
+            '105015875', // France
+            '102890719', // Netherlands
+            '104738515', // Ireland
+            '101355337', // Japan
+        ],
+    },
+};
+// Options for the "Contact location" dropdown
+const LOCATIONS = {
+    india: 'Indian profiles',
+    foreign: 'Non-Indian (foreign) profiles',
+    both: 'Indian + Non-Indian (50% each)',
+};
+
 // SalesQL selectors: inspect the extension UI on a LinkedIn profile and adjust these.
 // Playwright pierces open shadow DOM with plain CSS selectors.
 // NOTE: the long class names in SalesQL (e.g. _3gSLY11QrL7FNsZevEwV) are auto-generated and can change,
@@ -57,7 +86,9 @@ const MAX_SEARCH_PAGES = 100;
 // The floating SalesQL handle on the right edge of the LinkedIn page. Clicking it opens the full sidebar.
 // "data-v-step=0" plus the SalesQL logo image is stable; the long generated class names are not.
 const SALESQL_LAUNCHER = "[data-v-step='0']:has(img[alt='SalesQL'])";
-const SALESQL_REVEAL_BUTTON = "button.sql-button--primary:has-text('Reveal Info')";
+// The button that fetches contact data: "Reveal Info & Add" on most profiles, "Retrieve" on some.
+const SALESQL_ACTION_BUTTON = 'button.sql-button';
+const SALESQL_ACTION_TEXT = /reveal|retriev/i;
 // Link to the person's LinkedIn profile inside the revealed SalesQL card. The name sits two levels
 // above it, next to the headline. (innerText skips SalesQL's hidden tooltip duplicate of the name.)
 const SALESQL_PROFILE_LINK = "a[target='_blank'][href*='linkedin.com/in/']";
@@ -68,6 +99,9 @@ const SALESQL_VERIFY_ICON = ".sql-verification-icon";
 // After "Reveal Info": max wait for the first email, then max extra wait for the remaining rows.
 const SALESQL_FETCH_TIMEOUT_MS = 30000;
 const SALESQL_SETTLE_MS = 15000;
+// SalesQL's error message when a reveal fails ("We couldn't add the contact / Error adding profile...").
+const SALESQL_ERROR_TEXT = /couldn.t add the contact|error adding profile/i;
+const SALESQL_MAX_ATTEMPTS = 3;
 // Shown by SalesQL once a reveal is complete ("Added to My First Folder").
 const SALESQL_DONE_TEXT = /Added to /i;
 // ============================================================
@@ -93,10 +127,11 @@ async function getCompanyId(listPage, slug) {
     });
 }
 
-// `keywords` must already be URI-encoded.
-async function openSearchPage(listPage, companyId, keywords, pageNum) {
+// `keywords` must already be URI-encoded. `geo` is a key of GEO_FILTERS.
+async function openSearchPage(listPage, companyId, keywords, pageNum, geo) {
     const company = encodeURIComponent(JSON.stringify([companyId]));
-    const url = `https://www.linkedin.com/search/results/people/?keywords=${keywords}&currentCompany=${company}&origin=FACETED_SEARCH&page=${pageNum}`;
+    const geoParam = `&geoUrn=${encodeURIComponent(JSON.stringify(GEO_FILTERS[geo].ids))}`;
+    const url = `https://www.linkedin.com/search/results/people/?keywords=${keywords}&currentCompany=${company}${geoParam}&origin=FACETED_SEARCH&page=${pageNum}`;
     await listPage.goto(url, { waitUntil: 'domcontentloaded' });
     await listPage.waitForTimeout(Math.random() * 3000 + 3000);
     // Results lazy-render as you scroll
@@ -158,7 +193,7 @@ async function extractContact(p, candidateName, fullProfileUrl, company) {
     await p.goto(fullProfileUrl, { waitUntil: 'domcontentloaded' });
     await p.waitForTimeout(Math.random() * 4000 + 4000);
 
-    const revealBtn = p.locator(SALESQL_REVEAL_BUTTON).first();
+    const revealBtn = p.locator(SALESQL_ACTION_BUTTON).filter({ hasText: SALESQL_ACTION_TEXT }).first();
     const revealedProbe = p
         .locator(`${SALESQL_CONTACT_ROW} ${SALESQL_VALUE}`)
         .filter({ hasText: '@' })
@@ -198,21 +233,62 @@ async function extractContact(p, candidateName, fullProfileUrl, company) {
         }
     }
 
-    // Step 2: click "Reveal Info & Add". If this contact was revealed before,
-    // the button may be gone and the emails are already shown, so we skip the click.
-    try {
-        await revealBtn.waitFor({ state: 'visible', timeout: 8000 });
-        await revealBtn.click();
-    } catch {
-        console.log(`No reveal button for ${candidateName}, checking for already-revealed emails...`);
-    }
-
-    // SalesQL fetches the data after the click; masked placeholders (j***@...) are not real emails yet.
+    // Step 2: click "Reveal Info & Add" / "Retrieve" until real emails show. A reveal can be followed by a
+    // "Retrieve" button, so each distinct button label is clicked once. If the contact was revealed before,
+    // there is no button and the emails are already shown.
+    // SalesQL sometimes answers with a "We couldn't add the contact" error; then the same button is clicked
+    // again after a pause, up to SALESQL_MAX_ATTEMPTS times.
+    // Masked placeholders (j***@...) are not real emails yet.
     const rows = p.locator(SALESQL_CONTACT_ROW).filter({ hasText: /^[^*]*@[^*]*$/ });
-    try {
-        await rows.first().waitFor({ state: 'visible', timeout: SALESQL_FETCH_TIMEOUT_MS });
-    } catch {
-        console.log(`SalesQL showed no email for ${candidateName} (${company}) within ${SALESQL_FETCH_TIMEOUT_MS / 1000}s, skipping.`);
+    // SalesQL's error message does not go away by itself (and its close icon can't be clicked reliably),
+    // so a new error is detected by the number of error messages on the page going up after a click.
+    const errorMessages = p.getByText(SALESQL_ERROR_TEXT);
+    const countErrors = () => errorMessages.count().catch(() => 0);
+
+    const attempts = new Map(); // button label -> clicks (each label is clicked at most SALESQL_MAX_ATTEMPTS times)
+    let lastLabel = null;
+    let retryLabel = null; // label allowed to be clicked again after an error
+    let errorsBeforeClick = null; // null: not watching (no click yet, or this click's error was already counted)
+    let salesqlError = false;
+    let deadline = Date.now() + SALESQL_FETCH_TIMEOUT_MS; // moved forward only by a click, so the loop always ends
+    while ((await rows.count()) === 0 && Date.now() < deadline) {
+        const errorsNow = errorsBeforeClick === null ? 0 : await countErrors();
+        if (errorsBeforeClick !== null && errorsNow < errorsBeforeClick) errorsBeforeClick = errorsNow; // an old message went away
+        if (errorsBeforeClick !== null && errorsNow > errorsBeforeClick) {
+            errorsBeforeClick = null; // count this error once
+            const tries = attempts.get(lastLabel) || 0;
+            if (tries >= SALESQL_MAX_ATTEMPTS) {
+                salesqlError = true;
+                break;
+            }
+            console.log(`${candidateName}: SalesQL error "couldn't add the contact" (attempt ${tries}/${SALESQL_MAX_ATTEMPTS}), retrying...`);
+            await p.waitForTimeout(3000 * tries);
+            retryLabel = lastLabel;
+            continue;
+        }
+        const visible = await revealBtn.isVisible().catch(() => false);
+        const label = visible ? (await revealBtn.innerText().catch(() => '')).trim() : '';
+        const clickable = label && (!attempts.has(label) || label === retryLabel);
+        if (clickable && (await revealBtn.isEnabled().catch(() => false))) {
+            attempts.set(label, (attempts.get(label) || 0) + 1);
+            lastLabel = label;
+            retryLabel = null;
+            errorsBeforeClick = await countErrors();
+            deadline = Date.now() + SALESQL_FETCH_TIMEOUT_MS;
+            await revealBtn.click().catch(() => { });
+            console.log(`${candidateName}: clicked SalesQL "${label}", waiting for emails...`);
+            await p.waitForTimeout(1500);
+            continue;
+        }
+        await p.waitForTimeout(500);
+    }
+    if ((await rows.count()) === 0) {
+        if (salesqlError) {
+            console.log(`SalesQL could not add ${candidateName} (${company}) after ${SALESQL_MAX_ATTEMPTS} attempts ("Error adding profile" is on SalesQL's side), skipping.`);
+            return null;
+        }
+        const tried = attempts.size ? `after clicking ${[...attempts.keys()].map((l) => `"${l}"`).join(', ')}` : 'and no Reveal/Retrieve button was found';
+        console.log(`SalesQL showed no email for ${candidateName} (${company}) within ${SALESQL_FETCH_TIMEOUT_MS / 1000}s ${tried}, skipping.`);
         return null;
     }
     // More rows (Work + Direct) can keep arriving. SalesQL shows "Added to <folder>" once the reveal is
@@ -276,23 +352,23 @@ async function extractContact(p, candidateName, fullProfileUrl, company) {
 }
 
 // ---------- One extraction phase for one company ----------
-// Runs the same loop as before (visible cards first, "Show more results" only when they run out,
-// quota counts only successful extractions) against a given People-tab search.
+// Pages through LinkedIn people search results for the company (quota counts only successful extractions).
 //   category: 'HR' or 'Relevant'
 //   role:     the role the user picked (stored with the contact)
-//   keywordsParam: already URL-encoded LinkedIn keywords for the People tab
+//   keywordVariants: already URL-encoded keywords, longest query first
+//   geo:      'india' or 'foreign' (see GEO_FILTERS)
 //   useRelevanceFilter: true -> the LLM drops people who are not relevant to the role (and HR people)
 //   handledIds: ids already extracted/handled for this company in an earlier phase (never repeated)
 // Returns how many contacts were successfully extracted/updated.
-async function runPhase({ page, profilePage, company, resolved, category, role, keywordVariants, quota, useRelevanceFilter, handledIds }) {
+async function runPhase({ page, profilePage, company, resolved, category, role, keywordVariants, geo, quota, useRelevanceFilter, handledIds }) {
     if (quota <= 0) return 0;
-    const label = `${company} [${category}]`;
+    const label = `${company} [${category}, ${GEO_FILTERS[geo].label}]`;
 
     await page.bringToFront();
     // keywordVariants goes from the longest query to shorter ones; a long OR query can return nothing.
     let keywords = null;
     for (let v = 0; v < keywordVariants.length; v++) {
-        await openSearchPage(page, resolved.companyId, keywordVariants[v], 1);
+        await openSearchPage(page, resolved.companyId, keywordVariants[v], 1, geo);
         if (await hasResults(page)) {
             keywords = keywordVariants[v];
             break;
@@ -321,7 +397,7 @@ async function runPhase({ page, profilePage, company, resolved, category, role, 
             }
             pageNum++;
             console.log(`${label}: page used up (${successCount}/${quota}), opening results page ${pageNum}...`);
-            await openSearchPage(page, resolved.companyId, keywords, pageNum);
+            await openSearchPage(page, resolved.companyId, keywords, pageNum, geo);
             if (!(await hasResults(page))) {
                 console.log(`${label}: no more profiles available. Got ${successCount}/${quota}.`);
                 break;
@@ -389,6 +465,16 @@ async function runPhase({ page, profilePage, company, resolved, category, role, 
     return successCount;
 }
 
+// Runs a phase for the chosen location. "both": Indian profiles get half the quota (rounded up),
+// foreign profiles get the rest plus whatever the Indian half could not fill.
+async function runPhaseForLocation(args, location) {
+    if (location !== 'both') return runPhase({ ...args, geo: location });
+    const indian = await runPhase({ ...args, geo: 'india', quota: Math.ceil(args.quota / 2) });
+    if (args.quota - indian <= 0) return indian;
+    await args.page.waitForTimeout(Math.random() * 3000 + 3000);
+    return indian + (await runPhase({ ...args, geo: 'foreign', quota: args.quota - indian }));
+}
+
 app.get('/', (c) => {
     return c.html(`
     <!DOCTYPE html>
@@ -423,6 +509,11 @@ app.get('/', (c) => {
             <label><strong>Role you are targeting:</strong></label>
             <select id="role" onchange="onRoleChange()"></select>
             <input id="customRole" type="text" placeholder="Type the role (e.g. Robotics Engineer)" style="display:none;">
+
+            <label><strong>Contact location:</strong></label>
+            <select id="location">
+                ${Object.entries(LOCATIONS).map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}
+            </select>
 
             <label><strong>Contacts per company:</strong> <span id="perCompanyVal">1</span></label>
             <input id="perCompany" type="range" min="1" max="${MAX_PER_COMPANY}" value="1" style="width:100%; margin-bottom:20px;"
@@ -516,7 +607,8 @@ app.get('/', (c) => {
                             companies: companies.split(',').map(c => c.trim()).filter(Boolean),
                             perCompany: total,
                             hrCount: hr,
-                            role: role
+                            role: role,
+                            location: document.getElementById('location').value
                         })
                     });
                     const data = await response.json();
@@ -551,6 +643,7 @@ app.post('/run', async (c) => {
     if (Number.isNaN(hrQuota)) hrQuota = perCompany;
     hrQuota = Math.min(Math.max(hrQuota, 0), perCompany);
     const relevantQuota = role ? perCompany - hrQuota : 0;
+    const location = LOCATIONS[body.location] ? body.location : 'india';
 
     globalExtractionResults = [];
     isRunning = true;
@@ -574,7 +667,7 @@ app.post('/run', async (c) => {
             const build = (n) => encodeURIComponent(titles.slice(0, n).map((t) => `"${t}"`).join(' OR '));
             roleKeywordVariants = [...new Set([build(6), build(4), build(2)])];
         }
-        console.log(`Plan per company: ${hrQuota} HR + ${relevantQuota} relevant${role ? ` (role: ${role})` : ''}`);
+        console.log(`Plan per company: ${hrQuota} HR + ${relevantQuota} relevant${role ? ` (role: ${role})` : ''}, location: ${LOCATIONS[location]}`);
 
         console.log('🔌 Attaching to your running Chrome over CDP...');
         browser = await chromium.connectOverCDP(CDP_URL);
@@ -620,14 +713,14 @@ app.post('/run', async (c) => {
 
             // Phase 1: HR contacts (default)
             try {
-                await runPhase({
+                await runPhaseForLocation({
                     page, profilePage, company, resolved, role,
                     category: 'HR',
                     keywordVariants: [SEARCH_KEYWORDS],
                     quota: hrQuota,
                     useRelevanceFilter: false,
                     handledIds,
-                });
+                }, location);
             } catch (err) {
                 console.error(`Error processing HR contacts for ${company}:`, err.message);
             }
@@ -636,14 +729,14 @@ app.post('/run', async (c) => {
             if (relevantQuota > 0) {
                 if (hrQuota > 0) await page.waitForTimeout(Math.random() * 5000 + 5000);
                 try {
-                    await runPhase({
+                    await runPhaseForLocation({
                         page, profilePage, company, resolved, role,
                         category: 'Relevant',
                         keywordVariants: roleKeywordVariants,
                         quota: relevantQuota,
                         useRelevanceFilter: true,
                         handledIds,
-                    });
+                    }, location);
                 } catch (err) {
                     console.error(`Error processing relevant contacts for ${company}:`, err.message);
                 }
@@ -692,3 +785,4 @@ app.get('/download-csv', (c) => {
 
 console.log('🌐 Local Web App active at: http://localhost:3000');
 serve({ fetch: app.fetch, port: 3000 });
+checkModels();

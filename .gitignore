@@ -4,4 +4,7 @@ index.js
 server1.js
 node_modules/
 .env
+# Google service account keys and other local JSON (never commit keys)
 *.json
+!package.json
+!package-lock.json

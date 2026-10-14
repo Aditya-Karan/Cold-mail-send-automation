@@ -1,195 +1,175 @@
-# SalesQL LinkedIn Lead Extractor & Mail Merge Hub
+# LinkedIn Lead Extractor & Cold Mail Automation
 
-An end-to-end B2B lead generation and cold outreach pipeline that discovers, verifies, and extracts verified HR and role-relevant decision-maker emails from LinkedIn using the **SalesQL Chrome Extension**, **Playwright over Chrome DevTools Protocol (CDP)**, **Google Gemini AI**, and **Supabase**. Includes a built-in **Mail Merge** suite to sync leads directly to Google Sheets and generate personalized cold outreach emails from your resume.
+A local web app that finds HR and role-relevant contacts at target companies on LinkedIn, reveals their emails with the **SalesQL** Chrome extension, stores them in **Supabase**, and helps you send cold emails: it appends the leads to a **Google Sheet** for mail merge and drafts a personalized email template from your resume with free **LLMs** (Gemini, Groq, OpenRouter).
+
+It drives **your own Chrome** (with your LinkedIn and SalesQL logins) through **Playwright** over the Chrome DevTools Protocol, so nothing has to log in again.
+
+> [!WARNING]
+> Automating LinkedIn is against LinkedIn's User Agreement and can get an account restricted. Use small volumes, at your own risk. SalesQL reveals use your SalesQL credits.
 
 ---
 
 ## ✨ Features
 
-- **Automated SalesQL Extraction**: Connects to your active Chrome browser via CDP (`port 9222`) without needing to re-login to LinkedIn or SalesQL.
-- **Dual-Category Targeting (HR + Relevant Roles)**:
-  - Extract HR decision-makers (Talent Acquisition, Recruiters, HR Managers).
-  - Extract role-specific peers & hiring managers (e.g. AI Scientists, Engineering Managers, Directors, CTOs).
-  - Flexible split slider to choose exactly how many HR vs. Role-relevant contacts to pull per company.
-- **AI Company & Role Intelligence (Gemini)**:
-  - Resolves typed company names to official LinkedIn company slugs.
-  - Dynamically determines real-world LinkedIn search titles for any chosen role.
-  - Uses AI relevance filtering to discard off-target candidates from the role-relevant pool.
-- **Persistent Database & Deduplication (Supabase)**:
-  - `contacts_total`: Stores historical leads indexed by `linkedin_id` to prevent re-extracting the same person or burning SalesQL credits.
-  - `contacts_current`: Tracks only the leads extracted during the most recent run.
-- **Infinite Pagination & Accurate Quotas**: Scrolls candidate lists and clicks *"Show more results"*; skipped/duplicate profiles do not consume quota slots.
-- **Integrated Mail Merge Hub**:
-  - **Google Sheets Sync**: 1-click append from the latest run to Google Sheets (`FirstName` | `Recipient` | `Company` | `Email Sent`) using lightweight Google Service Account JWT auth.
-  - **AI Cold Email Generator**: Upload a resume (PDF, Word DOCX, or TXT) and target role to generate tailored email drafts with `{{FirstName}}` and `{{Company}}` placeholders.
+### Tab 1: Extract leads
+- **Company resolution:** a typed name (e.g. `google`) is matched to the official LinkedIn company page by an LLM.
+- **HR + role-relevant contacts:** pick a role (e.g. *AI Scientist*); an LLM generates matching LinkedIn titles (Head of AI, ML Engineer...) and filters out off-target people. A slider splits each company's quota between HR and role contacts (up to 40 per company).
+- **Location filter:** Indian profiles, non-Indian profiles (US, UK, Canada, Germany, Australia, Singapore, UAE, France, Netherlands, Ireland, Japan), or 50% of each.
+- **Robust search:** uses LinkedIn people search filtered by company and location, reads results without relying on LinkedIn's CSS class names, and pages through results.
+- **SalesQL email reveal:** clicks *Reveal Info & Add* / *Retrieve*, waits for SalesQL to finish loading, retries when SalesQL reports *"We couldn't add the contact"*, and prefers the Work email.
+- **No wasted credits:** people already in the database for that company are skipped without opening their profile.
+- **Human-paced:** randomized delays between pages, profiles (8–15 s) and companies (15–25 s).
+- **CSV export** of the latest run.
+
+### Tab 2: Mail merge
+- **Google Sheets export:** appends the latest run as `FirstName | Recipient | Company | Email Sent`, tidies names (`Dr. Jane Doe` → `Jane`, `AMAZON` → `Amazon`) and skips emails already in the sheet. A **Use previous link** button refills the last sheet you used.
+- **AI email drafts:** upload your resume (PDF, DOCX or TXT), pick the role, and get a template with `{{FirstName}}` and `{{Company}}` placeholders, using only facts from your resume.
+- **Model picker:** choose one or more free models to get one draft from each and pick the best; with nothing chosen, a random available model writes it.
+
+### LLM layer
+- Every LLM call goes through `llm.js`: **Gemini first**, then **Groq** and **OpenRouter** when Gemini is busy or out of quota (one attempt per model, two rounds).
+- Models a provider no longer offers are disabled at startup; models that answer *payment required / forbidden / not found* (HTTP 402/403/404) are disabled after the first failure and shown greyed out in the picker.
 
 ---
 
-## 📌 Architecture & Key Files
+## 📌 Project structure
 
-| File | Description |
+| File | What it does |
 |---|---|
-| **[start-chrome.bat](file:///d:/javascript/Proj-2/start-chrome.bat)** | Launches an isolated Chrome instance with remote debugging on port `9222` and persistent user profile at `C:\chrome-debug`. |
-| **[server.js](file:///d:/javascript/Proj-2/server.js)** | Main [Hono](https://hono.dev/) server hosting the web app (`http://localhost:3000`), CDP controller across two tabs, and orchestration engine. |
-| **[resolveCompany.js](file:///d:/javascript/Proj-2/resolveCompany.js)** | Google Gemini integration for company slug resolution, role keywords generation, and relevance filtering. |
-| **[db.js](file:///d:/javascript/Proj-2/db.js)** | Supabase database layer for checking existing leads, upserting contacts, and fetching latest run results. |
-| **[schema.sql](file:///d:/javascript/Proj-2/schema.sql)** | Supabase SQL schema defining `contacts_total` and `contacts_current` with Row Level Security (RLS) and migration queries. |
-| **[mailMerge.js](file:///d:/javascript/Proj-2/mailMerge.js)** | Mail merge backend: Google Sheets API integration (pure `node:crypto`) and Gemini resume-tailored email drafting. |
+| [server.js](server.js) | [Hono](https://hono.dev/) web app on `http://localhost:3000`, the Extract page, LinkedIn search and SalesQL automation over CDP. |
+| [llm.js](llm.js) | Multi-provider LLM client with failover (Gemini, Groq, OpenRouter, optional Cerebras). |
+| [resolveCompany.js](resolveCompany.js) | LLM prompts: company page matching, role titles, relevance filtering. |
+| [mailMerge.js](mailMerge.js) | Mail Merge page: Google Sheets API (service account JWT via `node:crypto`), resume parsing, multi-model drafts. |
+| [db.js](db.js) | Supabase access: deduplication lookups, saving contacts, reading the latest run. |
+| [schema.sql](schema.sql) | Supabase tables `contacts_total` and `contacts_current`. |
+| [start-chrome.bat](start-chrome.bat) | Starts a separate Chrome profile (`C:\chrome-debug`) with remote debugging on port 9222. |
+| [.env.example](.env.example) | All settings, with placeholders. |
 
 ---
 
 ## 🚀 Prerequisites
 
-1. **Operating System**: Windows (required for `start-chrome.bat`)
-2. **Node.js**: v18.0.0 or higher
-3. **Google Chrome**: Installed on your system
-4. **LinkedIn Account**: Active account (logged in inside the debug Chrome window)
-5. **SalesQL Extension**: Installed in the debug Chrome instance with available credits
-6. **Google Gemini API Key**: For AI company resolution, candidate filtering, and email generation
-7. **Supabase Project**: Free database instance
-8. *(Optional)* **Google Cloud Service Account**: For syncing leads to Google Sheets
+- **Windows** (for `start-chrome.bat`; on macOS/Linux start Chrome yourself with `--remote-debugging-port=9222 --user-data-dir=<folder>`)
+- **Node.js 18+** and **Google Chrome**
+- A **LinkedIn** account and the **SalesQL** extension with credits
+- A free **Supabase** project
+- At least one LLM key: **Gemini** ([AI Studio](https://aistudio.google.com/apikey)), **Groq** ([console](https://console.groq.com/keys)) or **OpenRouter** ([keys](https://openrouter.ai/keys))
+- *(Optional, for Sheets export)* a **Google Cloud service account** with the Google Sheets API enabled
 
 ---
 
-## 🛠️ Installation & Setup
+## 🛠️ Setup
 
-### 1. Clone & Install Dependencies
+### 1. Install
 
 ```bash
-git clone https://github.com/ARox2005/LinkedIn-Email-Finder.git
-cd LinkedIn-Email-Finder
+git clone https://github.com/Aditya-Karan/Cold-mail-send-automation.git
+cd Cold-mail-send-automation
 npm install
 ```
 
-> [!NOTE]
-> If you plan to upload Word resumes (`.docx`) in the Mail Merge tab, install the optional `mammoth` parser:
-> ```bash
-> npm install mammoth
-> ```
+For Word (`.docx`) resumes in the Mail Merge tab, also run `npm install mammoth`.
 
-### 2. Configure Environment Variables
+### 2. Configure `.env`
 
-Copy [.env.example](file:///d:/javascript/Proj-2/.env.example) to `.env`:
-
-```env
-# Google Gemini
-GEMINI_API_KEY=your_gemini_api_key_here
-LLM_MODEL=gemini-3.8-flash
-LLM_FALLBACK_MODEL=gemini-2.5-flash-lite
-
-# Supabase
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_SERVICE_KEY=your_supabase_service_role_secret_key
-
-# (Optional) Google Sheets Service Account for Mail Merge
-GOOGLE_SERVICE_ACCOUNT_FILE=path/to/service-account.json
-# Or inline JSON:
-# GOOGLE_SERVICE_ACCOUNT_JSON={"type":"service_account",...}
+```bash
+cp .env.example .env      # Windows: copy .env.example .env
 ```
+
+Fill in `.env` (see [.env.example](.env.example) for every option):
+
+| Variable | Required | Notes |
+|---|---|---|
+| `SUPABASE_URL`, `SUPABASE_SERVICE_KEY` | yes | Use the **service_role** key (Supabase → Project Settings → API). |
+| `GEMINI_API_KEY` | one LLM key | Primary model; `LLM_MODEL` / `LLM_FALLBACK_MODEL` choose the Gemini models. |
+| `GROQ_API_KEY`, `OPENROUTER_API_KEY` | optional | Free fallbacks, also selectable in the Mail Merge picker. |
+| `CEREBRAS_API_KEY` + `CEREBRAS_MODELS` | optional | Needs a paid Cerebras plan. |
+| `GROQ_MODELS`, `OPENROUTER_MODELS` | optional | Comma-separated model lists, if a provider renames models. |
+| `GOOGLE_SERVICE_ACCOUNT_FILE` | for Sheets | Path to the service account JSON key (or `GOOGLE_SERVICE_ACCOUNT_JSON` inline). |
+| `GOOGLE_SHEET_ID`, `GOOGLE_SHEET_TAB` | optional | Pre-fill the sheet link and tab. |
 
 > [!IMPORTANT]
-> Use the **`service_role`** secret key for `SUPABASE_SERVICE_KEY` (Supabase Dashboard > Settings > API) so the backend can bypass Row Level Security to insert records.
+> `.env` and all `*.json` files except `package.json` / `package-lock.json` are git-ignored. Keep your service account key and `.env` out of the repository.
 
-### 3. Setup Supabase Database
+### 3. Create the database tables
 
-1. Navigate to the **SQL Editor** in your [Supabase Dashboard](https://supabase.com/dashboard).
-2. Open and run the statements in [schema.sql](file:///d:/javascript/Proj-2/schema.sql).
-3. This creates:
-   - `contacts_total`: Lifetime database of leads.
-   - `contacts_current`: Leads from the current run.
-   - Adds `contact_category` (`HR` or `Relevant`) and `target_role` columns.
+In the Supabase **SQL Editor**, run [schema.sql](schema.sql). It creates `contacts_total` (every contact ever extracted, keyed by LinkedIn ID) and `contacts_current` (the latest run), with Row Level Security on.
 
-### 4. First-Time Chrome & SalesQL Setup
+### 4. Set up Chrome once
 
-Run the batch script:
-```cmd
-start-chrome.bat
-```
+Run `start-chrome.bat`. In the Chrome window that opens:
+1. Log into **LinkedIn**.
+2. Install **SalesQL** from the Chrome Web Store and sign in.
 
-In the Chrome window that opens:
-1. Log into your **[LinkedIn](https://www.linkedin.com)** account.
-2. Install the **SalesQL** extension from the Chrome Web Store.
-3. Open the SalesQL extension icon and sign in.
-4. *All logins are permanently saved in `C:\chrome-debug`. You only need to do this once.*
+Logins are kept in `C:\chrome-debug`, so this is a one-time step.
+
+### 5. (Optional) Google Sheets
+
+Create a service account in Google Cloud, enable the **Google Sheets API**, download its JSON key, and share your sheet with the service account's `client_email` as **Editor**.
 
 ---
 
-## 💻 Running the Application
+## 💻 Running
 
-### Step 1: Start Chrome in Debug Mode
-Ensure any existing instances of the debug Chrome are closed, then run:
-```cmd
-start-chrome.bat
-```
-*(Leave this Chrome window open during automation).*
+1. Close any earlier debug Chrome windows, then run `start-chrome.bat` and leave that window open.
+2. Start the app:
+   ```bash
+   node server.js
+   ```
+3. Open **http://localhost:3000**.
 
-### Step 2: Start the Web App
-```bash
-node server.js
-```
-The application will be live at **`http://localhost:3000`**.
+### Extract leads
+1. Enter company names separated by commas (e.g. `google, microsoft, stripe`).
+2. Pick a role, or `None (HR only)`, or `Other...` to type one.
+3. Pick the contact location.
+4. Set contacts per company and the HR / role split.
+5. Click **Launch Extraction Loop**, then **Download Final Company CSV** when done. Progress is printed in the terminal.
 
----
-
-## 🖥️ Using the Web Hub
-
-### Tab 1: Extract Leads (`/`)
-
-1. **Target Company Slugs**: Enter company names or slugs separated by commas (e.g. `google, microsoft, stripe, airbnb, meta`).
-2. **Role you are targeting**:
-   - Choose `None (HR only)` to extract recruiters and HR managers only.
-   - Choose a specific role (e.g. `AI Scientist`, `Software Engineer`, `Product Manager`) or pick `Other...` to enter a custom role.
-3. **Contacts per company & Split Slider**:
-   - Set the total quota (up to 40 per company).
-   - Adjust the split between **HR contacts** and **Role-relevant contacts**.
-4. Click **🚀 Launch Extraction Loop**.
-5. Once complete, click **📥 Download Final Company CSV** to download `extracted_hr_decision_makers.csv`.
+### Mail merge
+1. **Preview latest run**, paste your Google Sheet link (or click **Use previous link**) and click **Append to Google Sheet**.
+2. Upload your resume, pick the role and models, click **Generate draft**, choose a draft with **Use this draft**, edit it, and copy it into your mail merge tool.
 
 ---
 
-### Tab 2: Mail Merge (`/mail-merge`)
+## 📂 Output fields
 
-1. **Google Sheets Export**:
-   - Previews clean rows from the latest extraction: `FirstName`, `Recipient`, `Company`.
-   - Cleans names (removes Dr./Prof., trims commas) and tidies company names (e.g. `AMAZON` → `Amazon`).
-   - Paste your Google Sheet URL or ID and click **Append to Google Sheet**.
-   - Automatically skips contacts whose emails already exist in the sheet.
-   - *(Note: Share your Google Sheet with the Service Account email as Editor).*
-2. **AI Cold Outreach Draft Generator**:
-   - Upload your Resume (`.pdf`, `.docx`, `.txt`).
-   - Choose your target role and optionally supply your resume/portfolio link.
-   - Add custom notes (e.g. "Focus on distributed systems").
-   - Click **Generate Draft with Gemini** to generate:
-     - Optimized Subject Line.
-     - Email body populated with `{{FirstName}}` and `{{Company}}` tags.
-     - 3–5 bullet points highlighting relevant achievements extracted strictly from your resume.
-
----
-
-## 📂 Output Data Schema
-
-Exported CSV files and Supabase records include the following fields:
-
-| Field | Supabase Column | Description |
+| CSV field | Supabase column | Description |
 |---|---|---|
-| `Company` | `company` | Company name (uppercase) |
+| `Company` | `company` | Company name as typed (uppercase) |
 | `Category` | `contact_category` | `HR` or `Relevant` |
-| `Role` | `target_role` | Target role (if `Relevant`) |
-| `FullName` | `full_name` | Contact's full name |
-| `LinkedInProfile` | `linkedin_profile` | Direct URL to LinkedIn profile |
-| `EmailAddress` | `email_address` | Primary email (Work email preferred) |
-| `EmailType` | `email_type` | Email tag (`work`, `personal`) |
-| `EmailStatus` | `email_status` | Verification state (`verified` / `unverified`) |
-| `AllEmails` | `all_emails` | Semicolon-delimited list of all found emails |
-| `LinkedInId` | `linkedin_id` | Unique LinkedIn profile handle |
-| `CompanySlug` | `company_slug` | Resolved LinkedIn company slug |
+| `Role` | `target_role` | Target role (for `Relevant`) |
+| `FullName` | `full_name` | Contact's name |
+| `LinkedInProfile` | `linkedin_profile` | Profile URL |
+| `EmailAddress` | `email_address` | Primary email (Work preferred) |
+| `EmailType` | `email_type` | SalesQL tag (`Work`, `Direct`...) |
+| `EmailStatus` | `email_status` | `verified` / `unverified` |
+| `AllEmails` | `all_emails` | All emails found, `;` separated |
+| — | `linkedin_id` | LinkedIn profile handle (deduplication key) |
+| — | `company_slug` | Resolved LinkedIn company slug |
 
 ---
 
-## ⚠️ Troubleshooting & Tips
+## ⚠️ Troubleshooting
 
-- **`Could not run. Is Chrome open via start-chrome.bat?`**: Ensure Chrome was launched via `start-chrome.bat` and port `9222` is not blocked by another process.
-- **`SalesQL sidebar did not open`**: Confirm that the SalesQL extension is enabled and logged in within the `C:\chrome-debug` browser.
-- **`Google refused access (403)`**: Share the Google Sheet with the `client_email` listed in your Google service account JSON as an **Editor**, and enable the Google Sheets API in Google Cloud Console.
-- **Word (.docx) resumes fail in Mail Merge**: Run `npm install mammoth` to enable Word document parsing.
-- **LinkedIn Rate Limiting**: The system includes built-in randomized delays between profiles (8–15s) and companies (15–25s) to protect your account.
+| Message / symptom | Fix |
+|---|---|
+| `Could not run. Is Chrome open via start-chrome.bat?` | Start Chrome with `start-chrome.bat`; port 9222 must be free. |
+| `Could not find LinkedIn's company id` | Check the company name, or type its LinkedIn slug (the part after `/company/`). |
+| `SalesQL extension did not load` / `sidebar did not open` | Make sure SalesQL is installed and signed in, in the `C:\chrome-debug` Chrome. |
+| `SalesQL could not add <name> after 3 attempts` | An error on SalesQL's side for that profile; it is skipped. Report the profile URL to SalesQL support if it keeps happening. |
+| `[llm] ... HTTP 429` / `503` | Quota or high demand; the next model is used automatically. |
+| A model is greyed out in the picker | The provider refused it (402/403/404) or no longer offers it; set `GROQ_MODELS` / `OPENROUTER_MODELS` to other models. |
+| `Google refused access (403)` | Share the sheet with the service account email as Editor and enable the Google Sheets API. |
+| Word resumes fail | `npm install mammoth`, or upload a PDF. |
+| `Could not read any text from that resume` | The PDF is a scanned image; upload a text PDF, DOCX or TXT. |
+
+---
+
+## 📄 Resume entry
+
+**AI-Powered B2B Lead Generation & Cold Outreach Automation Platform**
+*JavaScript, Node.js, Hono, Playwright, Chrome DevTools Protocol, Google Gemini, Groq, OpenRouter, Supabase, PostgreSQL, Google Sheets API, REST APIs*
+
+- Built a **lead generation pipeline** in **Node.js** with **Playwright** and **CDP** to automate **LinkedIn** search with **geo-location filters** and extract work emails via **SalesQL**.
+- Engineered a **multi-LLM failover** layer across **Gemini, Groq and OpenRouter** (8 models), cutting **rate-limit (HTTP 429)** recovery from ~30 s to **under 2 s**.
+- Designed a **Supabase (PostgreSQL)** store with **deduplication** and a **Google Sheets API** mail merge using **Generative AI** to draft personalized emails from **PDF/DOCX** resumes.

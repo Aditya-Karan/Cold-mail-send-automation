@@ -1,0 +1,23 @@
+{
+  "name": "proj-2",
+  "version": "1.0.0",
+  "description": "extract emails of hrs from linkedin via salesql",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "author": "Animesh Sharma, Aditya Karan",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@google/genai": "^2.27.0",
+    "@hono/node-server": "^2.1.4",
+    "@supabase/ssr": "^0.12.7",
+    "@supabase/supabase-js": "^2.117.3",
+    "dotenv": "^18.0.6",
+    "hono": "^4.13.13",
+    "json2csv": "^6.0.0-alpha.2",
+    "playwright": "^1.63.0",
+    "unpdf": "^1.8.1"
+  }
+}
