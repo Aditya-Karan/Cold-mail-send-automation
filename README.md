@@ -1,11 +1,11 @@
 # LinkedIn Lead Extractor & Cold Mail Automation
 
-A local web app that finds HR and role-relevant contacts at target companies on LinkedIn, reveals their emails with the **SalesQL** Chrome extension, stores them in **Supabase**, and helps you send cold emails: it appends the leads to a **Google Sheet** for mail merge and drafts a personalized email template from your resume with free **LLMs** (Gemini, Groq, OpenRouter).
+A local web app that finds HR and role-relevant contacts at target companies on LinkedIn, reveals their emails with the **SalesQL** and **Apollo.io** Chrome extensions, stores them in **Supabase**, and helps you send cold emails: it appends the leads to a **Google Sheet** for mail merge and drafts a personalized email template from your resume with free **LLMs** (Gemini, Groq, OpenRouter).
 
-It drives **your own Chrome** (with your LinkedIn and SalesQL logins) through **Playwright** over the Chrome DevTools Protocol, so nothing has to log in again.
+It drives **your own Chrome** (with your LinkedIn, SalesQL and Apollo.io logins) through **Playwright** over the Chrome DevTools Protocol, so nothing has to log in again.
 
 > [!WARNING]
-> Automating LinkedIn is against LinkedIn's User Agreement and can get an account restricted. Use small volumes, at your own risk. SalesQL reveals use your SalesQL credits.
+> Automating LinkedIn is against LinkedIn's User Agreement and can get an account restricted. Use small volumes, at your own risk. SalesQL reveals and Apollo "Access email" clicks use your credits on those services.
 
 ---
 
@@ -16,7 +16,17 @@ It drives **your own Chrome** (with your LinkedIn and SalesQL logins) through **
 - **HR + role-relevant contacts:** pick a role (e.g. *AI Scientist*); an LLM generates matching LinkedIn titles (Head of AI, ML Engineer...) and filters out off-target people. A slider splits each company's quota between HR and role contacts (up to 40 per company).
 - **Location filter:** Indian profiles, non-Indian profiles (US, UK, Canada, Germany, Australia, Singapore, UAE, France, Netherlands, Ireland, Japan), or 50% of each.
 - **Robust search:** uses LinkedIn people search filtered by company and location, reads results without relying on LinkedIn's CSS class names, and pages through results.
-- **SalesQL email reveal:** clicks *Reveal Info & Add* / *Retrieve*, waits for SalesQL to finish loading, retries when SalesQL reports *"We couldn't add the contact"*, and prefers the Work email.
+- **Email finder choice:** a dropdown picks the extension:
+
+  | Option | Behaviour |
+  |---|---|
+  | **SalesQL → Apollo.io** (default) | SalesQL first; Apollo.io when SalesQL finds no email or its credits run out (SalesQL is then skipped for the rest of the run). No email from either → the person is skipped. |
+  | **SalesQL only** | Only SalesQL. When its credits run out, the run stops early and the page says so. |
+  | **Apollo.io only** | Only Apollo.io; SalesQL is never opened. |
+
+- **SalesQL:** clicks *Reveal Info & Add* / *Retrieve*, waits for SalesQL to finish loading, retries up to 3 times when SalesQL reports *"We couldn't add the contact"*, and detects used-up credits (a visible *"Not enough credits"* message or *"Upgrade plan"* box).
+- **Apollo.io:** opens Apollo's side panel itself (by clicking Apollo's round button on the profile) and reads it: emails already shown are read for free, *Access email* is clicked when needed (uses an Apollo credit), and *Unavailable* / *"This profile isn't linked to a contact in Apollo"* mean no email. The panel is only trusted once it shows the current person's name, so an email is never taken from the previous profile.
+- **Work email preferred** when a person has several.
 - **No wasted credits:** people already in the database for that company are skipped without opening their profile.
 - **Human-paced:** randomized delays between pages, profiles (8–15 s) and companies (15–25 s).
 - **CSV export** of the latest run.
@@ -36,7 +46,7 @@ It drives **your own Chrome** (with your LinkedIn and SalesQL logins) through **
 
 | File | What it does |
 |---|---|
-| [server.js](server.js) | [Hono](https://hono.dev/) web app on `http://localhost:3000`, the Extract page, LinkedIn search and SalesQL automation over CDP. |
+| [server.js](server.js) | [Hono](https://hono.dev/) web app on `http://localhost:3000`, the Extract page, LinkedIn search, SalesQL and Apollo.io automation over CDP. |
 | [llm.js](llm.js) | Multi-provider LLM client with failover (Gemini, Groq, OpenRouter, optional Cerebras). |
 | [resolveCompany.js](resolveCompany.js) | LLM prompts: company page matching, role titles, relevance filtering. |
 | [mailMerge.js](mailMerge.js) | Mail Merge page: Google Sheets API (service account JWT via `node:crypto`), resume parsing, multi-model drafts. |
@@ -50,8 +60,8 @@ It drives **your own Chrome** (with your LinkedIn and SalesQL logins) through **
 ## 🚀 Prerequisites
 
 - **Windows** (for `start-chrome.bat`; on macOS/Linux start Chrome yourself with `--remote-debugging-port=9222 --user-data-dir=<folder>`)
-- **Node.js 18+** and **Google Chrome**
-- A **LinkedIn** account and the **SalesQL** extension with credits
+- **Node.js 22+** (the Apollo.io panel is read with Node's built-in `WebSocket`) and **Google Chrome**
+- A **LinkedIn** account, the **SalesQL** extension, and (as a fallback) the **Apollo.io** extension
 - A free **Supabase** project
 - At least one LLM key: **Gemini** ([AI Studio](https://aistudio.google.com/apikey)), **Groq** ([console](https://console.groq.com/keys)) or **OpenRouter** ([keys](https://openrouter.ai/keys))
 - *(Optional, for Sheets export)* a **Google Cloud service account** with the Google Sheets API enabled
@@ -93,13 +103,14 @@ Fill in `.env` (see [.env.example](.env.example) for every option):
 
 ### 3. Create the database tables
 
-In the Supabase **SQL Editor**, run [schema.sql](schema.sql). It creates `contacts_total` (every contact ever extracted, keyed by LinkedIn ID) and `contacts_current` (the latest run), with Row Level Security on.
+In the Supabase **SQL Editor**, run [schema.sql](schema.sql) (safe to re-run). It creates `contacts_total` (every contact ever extracted, keyed by LinkedIn ID) and `contacts_current` (the latest run), with Row Level Security on.
 
 ### 4. Set up Chrome once
 
 Run `start-chrome.bat`. In the Chrome window that opens:
 1. Log into **LinkedIn**.
 2. Install **SalesQL** from the Chrome Web Store and sign in.
+3. Install **Apollo.io** from the Chrome Web Store and sign in. During a run the app opens Apollo's **side panel** itself, by clicking Apollo's round button on the LinkedIn page.
 
 Logins are kept in `C:\chrome-debug`, so this is a one-time step.
 
@@ -122,8 +133,9 @@ Create a service account in Google Cloud, enable the **Google Sheets API**, down
 1. Enter company names separated by commas (e.g. `google, microsoft, stripe`).
 2. Pick a role, or `None (HR only)`, or `Other...` to type one.
 3. Pick the contact location.
-4. Set contacts per company and the HR / role split.
-5. Click **Launch Extraction Loop**, then **Download Final Company CSV** when done. Progress is printed in the terminal.
+4. Pick the email finder: SalesQL only, Apollo.io only, or SalesQL → Apollo.io.
+5. Set contacts per company and the HR / role split.
+6. Click **Launch Extraction Loop**, then **Download Final Company CSV** when done. Progress is printed in the terminal.
 
 ### Mail merge
 1. **Preview latest run**, paste your Google Sheet link (or click **Use previous link**) and click **Append to Google Sheet**.
@@ -141,11 +153,74 @@ Create a service account in Google Cloud, enable the **Google Sheets API**, down
 | `FullName` | `full_name` | Contact's name |
 | `LinkedInProfile` | `linkedin_profile` | Profile URL |
 | `EmailAddress` | `email_address` | Primary email (Work preferred) |
-| `EmailType` | `email_type` | SalesQL tag (`Work`, `Direct`...) |
-| `EmailStatus` | `email_status` | `verified` / `unverified` |
+| `EmailType` | `email_type` | Tag shown by SalesQL / Apollo.io (`Work`, `Direct`, `Personal`...) |
+| `EmailStatus` | `email_status` | `verified` / `unverified` (SalesQL), `unknown` (Apollo.io) |
 | `AllEmails` | `all_emails` | All emails found, `;` separated |
+| `Source` | — | Where the email came from: `SalesQL` or `Apollo.io` (CSV only) |
 | — | `linkedin_id` | LinkedIn profile handle (deduplication key) |
 | — | `company_slug` | Resolved LinkedIn company slug |
+
+---
+
+## 🧪 Testing
+
+The email-finding flow was tested in October 2026 at four levels, against a live LinkedIn account with SalesQL and Apollo.io installed. All final results passed.
+
+### 1. Finder logic (10 cases, simulated SalesQL / Apollo results)
+
+| Mode | Case | Expected and observed |
+|---|---|---|
+| SalesQL → Apollo.io | SalesQL finds an email | Saved from SalesQL; Apollo not used |
+| SalesQL → Apollo.io | SalesQL finds nothing | Apollo used, email saved from Apollo |
+| SalesQL → Apollo.io | Neither finds an email | Person skipped |
+| SalesQL → Apollo.io | SalesQL runs out of credits | Switches to Apollo for the rest of the run |
+| SalesQL → Apollo.io | Credits already gone earlier in the run | SalesQL not opened again; Apollo only |
+| SalesQL only | Email found / nothing found | Saved / skipped; Apollo never used |
+| SalesQL only | SalesQL runs out of credits | Run stops early with a message |
+| Apollo.io only | Email found / nothing found | Saved / skipped; SalesQL never used |
+
+The **Work** email was confirmed to be chosen as the primary email.
+
+### 2. Apollo panel parsing (6 cases)
+
+Email shown with its tag, *Access email* button, *Unavailable*, several emails with duplicates, emails outside the *Emails* section (ignored), and an email without a tag.
+
+### 3. Live Apollo.io, one real profile per state
+
+| Profile state in Apollo | Result | Time |
+|---|---|---|
+| Not in Apollo (panel closed at start) | Panel opened by the app, person skipped | 6 s |
+| Email already shown | Email read without using a credit | < 1 s |
+| *Unavailable* | Person skipped | < 1 s |
+| Profile page does not exist (404) | Gave up cleanly | 30 s |
+| *Access email* button | Clicked, Work email returned | 3 s |
+
+The panel followed the profile tab to the next profile without being clicked again.
+
+### 4. Live SalesQL
+
+| Case | Result |
+|---|---|
+| Reveal with credits | Work emails returned (verified and unverified) in 7–14 s |
+| Out of credits, *"Upgrade plan"* box showing | Detected in 2 s; switches to Apollo / stops the run, depending on the mode |
+| Normal profile with a *Reveal* button | No false "out of credits" |
+
+### 5. End to end, through the web app (Google, 1 HR contact, Indian profiles)
+
+| Mode | What happened | Time |
+|---|---|---|
+| Apollo.io only | Skipped 2 people already in the database and 2 that Apollo marks *Unavailable*; got the next person's email with *Access email*; saved to Supabase and the CSV (`Source = Apollo.io`) | ~2 min |
+| SalesQL → Apollo.io | SalesQL returned the first new person's email; Apollo not needed; saved (`Source = SalesQL`) | ~3 min |
+
+### Bugs found and fixed while testing
+- **SalesQL out of credits was not detected.** SalesQL keeps its *"You've used all your credits"* text hidden in the page even when it is not shown, and its box reports zero size, so the old check never fired: each profile waited 30 s and *SalesQL only* mode would not stop. It now treats a visible *"Upgrade plan"* button (or a visible *"Not enough credits"* message) as out of credits. A profile stuck in that state is now handled in 2 s instead of 41 s.
+- **Apollo's panel was not found when the app used its own tab.** Apollo's side panel belongs to the tab it was opened in, and Playwright does not see side panels opened after it connected. The app now opens the panel with Apollo's button and reads it through Chrome's debugging endpoint.
+
+### Known limitations
+- **Search accuracy:** LinkedIn's "currently at <company>" filter can include people who list the company next to another employer (one result had a `@jpmchase.com` email in a Google search).
+- **Apollo email status:** Apollo's panel does not show verified / unverified as text, so Apollo emails are saved as `unknown`.
+- **Slow LLM:** a hanging Gemini request waits up to 90 s before the next model is tried.
+- **Credits:** live tests of *Reveal* and *Access email* spend real SalesQL / Apollo credits.
 
 ---
 
@@ -160,6 +235,11 @@ Create a service account in Google Cloud, enable the **Google Sheets API**, down
 | `[llm] ... HTTP 429` / `503` | Quota or high demand; the next model is used automatically. |
 | A model is greyed out in the picker | The provider refused it (402/403/404) or no longer offers it; set `GROQ_MODELS` / `OPENROUTER_MODELS` to other models. |
 | `Google refused access (403)` | Share the sheet with the service account email as Editor and enable the Google Sheets API. |
+| `Apollo.io button not found on the LinkedIn page` | Install the Apollo.io extension in the debug Chrome (`C:\chrome-debug`) and sign in. |
+| `Apollo.io side panel did not show <name>` | The panel was slow or got toggled closed; the person is skipped. Close any Apollo panels left open and run again. |
+| `Stopped early: SalesQL credits are used up` | You chose *SalesQL only*; pick *Apollo.io only* or *SalesQL → Apollo.io*, or wait for SalesQL's weekly credits. |
+| `Apollo.io showed no email ... after "Access email"` | Probably out of Apollo credits; the person is skipped. |
+| `[llm] ... failed (timed out)` | A Gemini model hung; each LLM request waits up to 90 s before the next model is tried. |
 | Word resumes fail | `npm install mammoth`, or upload a PDF. |
 | `Could not read any text from that resume` | The PDF is a scanned image; upload a text PDF, DOCX or TXT. |
 
@@ -170,6 +250,6 @@ Create a service account in Google Cloud, enable the **Google Sheets API**, down
 **AI-Powered B2B Lead Generation & Cold Outreach Automation Platform**
 *JavaScript, Node.js, Hono, Playwright, Chrome DevTools Protocol, Google Gemini, Groq, OpenRouter, Supabase, PostgreSQL, Google Sheets API, REST APIs*
 
-- Built a **lead generation pipeline** in **Node.js** with **Playwright** and **CDP** to automate **LinkedIn** search with **geo-location filters** and extract work emails via **SalesQL**.
+- Built a **lead generation pipeline** in **Node.js** with **Playwright** and **CDP** to automate **LinkedIn** search with **geo-location filters** and extract work emails via **SalesQL** with **Apollo.io** fallback.
 - Engineered a **multi-LLM failover** layer across **Gemini, Groq and OpenRouter** (8 models), cutting **rate-limit (HTTP 429)** recovery from ~30 s to **under 2 s**.
 - Designed a **Supabase (PostgreSQL)** store with **deduplication** and a **Google Sheets API** mail merge using **Generative AI** to draft personalized emails from **PDF/DOCX** resumes.

@@ -104,10 +104,37 @@ const SALESQL_ERROR_TEXT = /couldn.t add the contact|error adding profile/i;
 const SALESQL_MAX_ATTEMPTS = 3;
 // Shown by SalesQL once a reveal is complete ("Added to My First Folder").
 const SALESQL_DONE_TEXT = /Added to /i;
+// Shown by SalesQL when the (weekly) credits are used up: a "We couldn't add the contact / Not enough credits"
+// message and a box with an "Upgrade plan" button. The box's text also sits hidden in the page beforehand,
+// so only what is visible counts, and "Upgrade plan" only after a Reveal/Retrieve click.
+const SALESQL_NO_CREDITS_TEXT = /not enough credits|used all your credits/i;
+const SALESQL_UPGRADE_TEXT = 'Upgrade plan';
+
+// Apollo.io side panel (see tryApollo)
+const APOLLO_PANEL_TEXT = /Contact information|isn.t linked to a contact in Apollo|Add to list/i;
+const APOLLO_NOT_FOUND_TEXT = /isn.t linked to a contact in Apollo/i;
+const APOLLO_LOAD_TIMEOUT_MS = 30000; // for the panel to open / switch to the new profile
+const APOLLO_TOGGLE = 'button[aria-label="Toggle Apollo side panel"]'; // Apollo's button on LinkedIn pages
+const APOLLO_MAX_TOGGLES = 3;
+const APOLLO_FETCH_TIMEOUT_MS = 30000; // after clicking "Access email"
+
+// Options for the "Email finder" dropdown
+const FINDERS = {
+    both: 'SalesQL → Apollo.io (Apollo when SalesQL finds nothing)',
+    salesql: 'SalesQL only',
+    apollo: 'Apollo.io only',
+};
+const SOURCE_SALESQL = 'SalesQL';
+const SOURCE_APOLLO = 'Apollo.io';
 // ============================================================
 
 let globalExtractionResults = [];
 let isRunning = false;
+// Per-run state (only one run at a time, see isRunning)
+let emailFinder = 'both'; // key of FINDERS
+let salesqlOutOfCredits = false; // set when SalesQL runs out of credits
+let stopReason = null; // set when the run cannot continue (SalesQL-only mode and no credits left)
+let apolloMissingLogged = false;
 
 // "Mail merge" tab (see mailMerge.js). It reuses the role list, minus the "HR only" entry.
 registerMailMergeRoutes(app, { roles: ROLES.filter((r) => r !== NO_ROLE && r !== OTHER_ROLE), otherRole: OTHER_ROLE });
@@ -188,16 +215,75 @@ async function collectNewCandidates(listPage, seen) {
 
 // ---------- Per-contact extraction (profile tab) ----------
 
-// Opens one profile in `p`, reveals SalesQL emails, and returns a result row (or null if skipped).
+// Opens one profile in `p` and gets the emails with the chosen finder (emailFinder):
+//   salesql: SalesQL only;  apollo: Apollo.io only;
+//   both:    SalesQL first (until its credits run out this run), then Apollo.io when SalesQL finds nothing.
+// Returns a result row, or null when no email was found.
 async function extractContact(p, candidateName, fullProfileUrl, company) {
     await p.goto(fullProfileUrl, { waitUntil: 'domcontentloaded' });
     await p.waitForTimeout(Math.random() * 4000 + 4000);
 
+    const useApollo = emailFinder !== 'salesql';
+    let found = null;
+    if (emailFinder !== 'apollo' && !salesqlOutOfCredits) {
+        found = await trySalesQL(p, candidateName, company);
+        if (!found && salesqlOutOfCredits) {
+            if (useApollo) {
+                console.log('SalesQL credits are used up: switching to Apollo.io for the rest of this run.');
+            } else {
+                stopReason = 'SalesQL credits are used up. Choose "Apollo.io only" or "SalesQL → Apollo.io" to continue.';
+                console.log(stopReason);
+                return null;
+            }
+        }
+        if (!found && useApollo) console.log(`${candidateName}: no email from SalesQL.`);
+    }
+    if (!found && useApollo) found = await tryApollo(p, candidateName, company);
+    if (!found) {
+        console.log(`No email found for ${candidateName} (${company}) with ${FINDERS[emailFinder]}, skipping.`);
+        return null;
+    }
+
+    const { emails, source } = found;
+    let fullName = found.fullName || '';
+    if (!fullName) {
+        try {
+            fullName = (await p.locator('h1').first().innerText({ timeout: 3000 })).trim();
+        } catch { }
+    }
+    if (!fullName || fullName === 'Unknown Lead') fullName = candidateName;
+
+    // Prefer the Work email as primary
+    const primary = emails.find((e) => e.tag.toLowerCase() === 'work') || emails[0];
+    console.log(`${candidateName}: ${emails.length} email(s) from ${source}.`);
+
+    return {
+        Company: company.toUpperCase(),
+        FullName: fullName.trim(),
+        LinkedInProfile: fullProfileUrl,
+        EmailAddress: primary.email,
+        EmailType: primary.tag,
+        EmailStatus: primary.verified,
+        AllEmails: emails.map((e) => `${e.email} (${e.tag || 'n/a'})`).join('; '),
+        Source: source,
+    };
+}
+
+// SalesQL on the open profile. Returns { source, emails: [{ email, tag, verified }], fullName } or null.
+// Sets salesqlOutOfCredits when SalesQL says the credits are used up.
+async function trySalesQL(p, candidateName, company) {
     const revealBtn = p.locator(SALESQL_ACTION_BUTTON).filter({ hasText: SALESQL_ACTION_TEXT }).first();
     const revealedProbe = p
         .locator(`${SALESQL_CONTACT_ROW} ${SALESQL_VALUE}`)
         .filter({ hasText: '@' })
         .first();
+    // Out of credits: SalesQL shows "Not enough credits" and/or an "Upgrade plan" box (their hidden copies don't count)
+    const upgradeProbe = p.getByText(SALESQL_UPGRADE_TEXT, { exact: true }).filter({ visible: true }).first();
+    const noCredits = {
+        isVisible: async () =>
+            (await p.getByText(SALESQL_NO_CREDITS_TEXT).filter({ visible: true }).count().catch(() => 0)) > 0 ||
+            (await upgradeProbe.isVisible().catch(() => false)),
+    };
 
     // Step 1: open the SalesQL sidebar by clicking its floating handle.
     // On every new profile page the extension loads collapsed, so we must always click it.
@@ -205,7 +291,7 @@ async function extractContact(p, candidateName, fullProfileUrl, company) {
     try {
         await launcher.waitFor({ state: 'visible', timeout: 20000 });
     } catch {
-        console.log(`SalesQL extension did not load for ${candidateName}, skipping.`);
+        console.log(`SalesQL extension did not load for ${candidateName}.`);
         return null;
     }
 
@@ -215,6 +301,7 @@ async function extractContact(p, candidateName, fullProfileUrl, company) {
         await Promise.race([
             revealBtn.waitFor({ state: 'visible', timeout: 10000 }),
             revealedProbe.waitFor({ state: 'visible', timeout: 10000 }),
+            upgradeProbe.waitFor({ state: 'visible', timeout: 10000 }),
         ]);
     } catch {
         console.log(`SalesQL sidebar did not open for ${candidateName}, retrying...`);
@@ -226,9 +313,10 @@ async function extractContact(p, candidateName, fullProfileUrl, company) {
             await Promise.race([
                 revealBtn.waitFor({ state: 'visible', timeout: 10000 }),
                 revealedProbe.waitFor({ state: 'visible', timeout: 10000 }),
+                upgradeProbe.waitFor({ state: 'visible', timeout: 10000 }),
             ]);
         } catch {
-            console.log(`SalesQL sidebar failed after retry for ${candidateName}, skipping.`);
+            console.log(`SalesQL sidebar failed after retry for ${candidateName}.`);
             return null;
         }
     }
@@ -252,6 +340,10 @@ async function extractContact(p, candidateName, fullProfileUrl, company) {
     let salesqlError = false;
     let deadline = Date.now() + SALESQL_FETCH_TIMEOUT_MS; // moved forward only by a click, so the loop always ends
     while ((await rows.count()) === 0 && Date.now() < deadline) {
+        if (await noCredits.isVisible().catch(() => false)) {
+            salesqlOutOfCredits = true;
+            return null;
+        }
         const errorsNow = errorsBeforeClick === null ? 0 : await countErrors();
         if (errorsBeforeClick !== null && errorsNow < errorsBeforeClick) errorsBeforeClick = errorsNow; // an old message went away
         if (errorsBeforeClick !== null && errorsNow > errorsBeforeClick) {
@@ -283,12 +375,16 @@ async function extractContact(p, candidateName, fullProfileUrl, company) {
         await p.waitForTimeout(500);
     }
     if ((await rows.count()) === 0) {
+        if (await noCredits.isVisible().catch(() => false)) {
+            salesqlOutOfCredits = true;
+            return null;
+        }
         if (salesqlError) {
-            console.log(`SalesQL could not add ${candidateName} (${company}) after ${SALESQL_MAX_ATTEMPTS} attempts ("Error adding profile" is on SalesQL's side), skipping.`);
+            console.log(`SalesQL could not add ${candidateName} (${company}) after ${SALESQL_MAX_ATTEMPTS} attempts ("Error adding profile" is on SalesQL's side).`);
             return null;
         }
         const tried = attempts.size ? `after clicking ${[...attempts.keys()].map((l) => `"${l}"`).join(', ')}` : 'and no Reveal/Retrieve button was found';
-        console.log(`SalesQL showed no email for ${candidateName} (${company}) within ${SALESQL_FETCH_TIMEOUT_MS / 1000}s ${tried}, skipping.`);
+        console.log(`SalesQL showed no email for ${candidateName} (${company}) within ${SALESQL_FETCH_TIMEOUT_MS / 1000}s ${tried}.`);
         return null;
     }
     // More rows (Work + Direct) can keep arriving. SalesQL shows "Added to <folder>" once the reveal is
@@ -318,37 +414,164 @@ async function extractContact(p, candidateName, fullProfileUrl, company) {
     }
 
     if (emails.length === 0) {
-        console.log(`No emails read for ${candidateName} (${company}), skipping.`);
+        console.log(`No emails read from SalesQL for ${candidateName} (${company}).`);
         return null;
     }
 
-    // Resolve the person's name: SalesQL card first, then LinkedIn's own page heading,
-    // then whatever the people-list card gave us.
+    // The person's name as shown on the SalesQL card (falls back to LinkedIn's heading in extractContact)
     let fullName = '';
     try {
         const link = p.locator(SALESQL_PROFILE_LINK).filter({ has: p.locator('img') }).first();
         const cardText = await link.locator('xpath=../..').innerText({ timeout: 3000 });
         fullName = cardText.split('\n').map((s) => s.trim()).filter(Boolean)[0] || '';
     } catch { }
-    if (!fullName) {
-        try {
-            fullName = (await p.locator('h1').first().innerText({ timeout: 3000 })).trim();
-        } catch { }
+    return { source: SOURCE_SALESQL, emails, fullName };
+}
+
+// ---------- Apollo.io (Chrome side panel) ----------
+// Apollo shows its UI in Chrome's side panel: an extension page (".../side-panel...html") whose content sits in
+// an assets.apollo.io frame. The panel belongs to the tab it was opened in and follows that tab's navigation,
+// so it is opened once in the profile tab with Apollo's own button on the LinkedIn page.
+// Playwright does not see side panels opened after it connected, so the panel is read (and clicked) through
+// Chrome's debugging endpoint directly.
+
+// Runs `expression` in a Chrome debugging target (by its websocket URL) and returns the result value.
+function cdpEvaluate(wsUrl, expression, timeoutMs = 10000) {
+    return new Promise((resolve, reject) => {
+        const ws = new WebSocket(wsUrl);
+        const timer = setTimeout(() => {
+            try { ws.close(); } catch { }
+            reject(new Error('debugging connection timed out'));
+        }, timeoutMs);
+        ws.onerror = () => {
+            clearTimeout(timer);
+            reject(new Error('debugging connection failed'));
+        };
+        ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, returnByValue: true } }));
+        ws.onmessage = (e) => {
+            const msg = JSON.parse(e.data);
+            if (msg.id !== 1) return;
+            clearTimeout(timer);
+            ws.close();
+            resolve(msg.result?.result?.value);
+        };
+    });
+}
+
+// Every open Apollo panel: [{ wsUrl, text }].
+async function apolloPanels() {
+    let targets = [];
+    try {
+        targets = await (await fetch(`${CDP_URL}/json/list`, { signal: AbortSignal.timeout(5000) })).json();
+    } catch {
+        return [];
     }
-    if (!fullName || fullName === 'Unknown Lead') fullName = candidateName;
+    const out = [];
+    for (const t of targets) {
+        if (!/assets\.apollo\.io|^chrome-extension:\/\/.*side-?panel/i.test(t.url)) continue;
+        const wsUrl = t.webSocketDebuggerUrl || `${CDP_URL.replace(/^http/, 'ws')}/devtools/page/${t.id}`;
+        const text = await cdpEvaluate(wsUrl, 'document.body ? document.body.innerText : ""').catch(() => '');
+        if (APOLLO_PANEL_TEXT.test(text || '')) out.push({ wsUrl, text });
+    }
+    return out;
+}
 
-    // Prefer the Work email as primary
-    const primary = emails.find((e) => e.tag.toLowerCase() === 'work') || emails[0];
+// Clicks Apollo's "Access email" button inside the panel. Returns true if it was found.
+const CLICK_ACCESS_EMAIL = `(() => {
+    const all = [...document.querySelectorAll('button, [role="button"], a, span, div')]
+        .filter((el) => (el.innerText || '').trim() === 'Access email');
+    if (all.length === 0) return false;
+    const el = all[all.length - 1];
+    (el.closest('button, [role="button"], a') || el).click();
+    return true;
+})()`;
 
-    return {
-        Company: company.toUpperCase(),
-        FullName: fullName.trim(),
-        LinkedInProfile: fullProfileUrl,
-        EmailAddress: primary.email,
-        EmailType: primary.tag,
-        EmailStatus: primary.verified,
-        AllEmails: emails.map((e) => `${e.email} (${e.tag || 'n/a'})`).join('; '),
-    };
+// Emails listed under "Emails" (up to "Phone numbers"), each with the tag on the next line ("Work"...).
+function apolloEmails(text) {
+    const section = (text.match(/\bEmails\b([\s\S]*?)(?:\bPhone numbers\b|$)/) || [])[1] || '';
+    const lines = section.split('\n').map((s) => s.trim()).filter(Boolean);
+    const emails = [];
+    lines.forEach((line, i) => {
+        const m = line.match(/^[A-Z0-9._%+'-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i);
+        if (!m || emails.some((e) => e.email.toLowerCase() === m[0].toLowerCase())) return;
+        const next = lines[i + 1] || '';
+        const tag = /^(work|personal|direct|other|home)$/i.test(next) ? next : '';
+        emails.push({ email: m[0], tag, verified: 'unknown' });
+    });
+    return emails;
+}
+
+// Apollo on the open profile. Returns { source, emails } or null.
+//   - no panel showing this person -> click Apollo's button on the page to open the side panel
+//   - emails already listed (free)  -> read them
+//   - "Access email" button         -> click it (uses an Apollo credit) and wait for the email
+//   - "Unavailable" / "isn't linked to a contact in Apollo" -> null
+async function tryApollo(p, candidateName, company) {
+    await p.bringToFront(); // the panel button acts on the active tab
+    const firstName = candidateName.split(/\s+/)[0].toLowerCase();
+    const toggle = p.locator(APOLLO_TOGGLE).first();
+
+    // Wait until a panel shows this person (not the previous profile) or says the profile is not in Apollo.
+    // "Not linked" must be seen 3 times in a row, so a message left over from the previous profile is not trusted.
+    // The button toggles the panel, so it is clicked at most APOLLO_MAX_TOGGLES times, 8s apart.
+    let panel = null;
+    let notFoundSeen = 0;
+    let toggles = 0;
+    let lastToggle = 0;
+    const started = Date.now();
+    const deadline = started + APOLLO_LOAD_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+        const panels = await apolloPanels();
+        panel = panels.find((x) => x.text.toLowerCase().includes(firstName) && /\bEmails\b/.test(x.text)) || null;
+        if (panel) break;
+        const notFound = panels.find((x) => APOLLO_NOT_FOUND_TEXT.test(x.text));
+        notFoundSeen = notFound ? notFoundSeen + 1 : 0;
+        if (notFoundSeen >= 3) {
+            console.log(`Apollo.io: ${candidateName} is not in Apollo.`);
+            return null;
+        }
+        const graceOver = panels.length === 0 || Date.now() - started > 4000; // let an open panel switch first
+        if (!notFound && graceOver && toggles < APOLLO_MAX_TOGGLES && Date.now() - lastToggle > 8000
+            && (await toggle.isVisible().catch(() => false))) {
+            await toggle.click().catch(() => { });
+            toggles++;
+            lastToggle = Date.now();
+            console.log(`${candidateName}: opening the Apollo.io side panel...`);
+        }
+        await p.waitForTimeout(1000);
+    }
+    if (!panel) {
+        if (!(await toggle.isVisible().catch(() => false))) {
+            if (!apolloMissingLogged) {
+                console.log('Apollo.io button not found on the LinkedIn page: is the Apollo.io extension installed and signed in, in the debug Chrome?');
+                apolloMissingLogged = true;
+            }
+        } else {
+            console.log(`Apollo.io side panel did not show ${candidateName} within ${APOLLO_LOAD_TIMEOUT_MS / 1000}s.`);
+        }
+        return null;
+    }
+
+    let emails = apolloEmails(panel.text);
+    if (emails.length === 0) {
+        const clicked = await cdpEvaluate(panel.wsUrl, CLICK_ACCESS_EMAIL).catch(() => false);
+        if (!clicked) {
+            console.log(`Apollo.io has no email for ${candidateName}.`);
+            return null;
+        }
+        console.log(`${candidateName}: clicked Apollo "Access email", waiting for the email...`);
+        const until = Date.now() + APOLLO_FETCH_TIMEOUT_MS;
+        while (emails.length === 0 && Date.now() < until) {
+            await p.waitForTimeout(1000);
+            const text = await cdpEvaluate(panel.wsUrl, 'document.body.innerText').catch(() => '');
+            emails = apolloEmails(text || '');
+        }
+        if (emails.length === 0) {
+            console.log(`Apollo.io showed no email for ${candidateName} after "Access email" (out of Apollo credits?).`);
+            return null;
+        }
+    }
+    return { source: SOURCE_APOLLO, emails };
 }
 
 // ---------- One extraction phase for one company ----------
@@ -386,7 +609,7 @@ async function runPhase({ page, profilePage, company, resolved, category, role, 
     let processed = 0;
     let skipped = 0;
 
-    while (successCount < quota) {
+    while (successCount < quota && !stopReason) {
         await page.bringToFront();
         let batch = await collectNewCandidates(page, seen);
 
@@ -423,7 +646,7 @@ async function runPhase({ page, profilePage, company, resolved, category, role, 
         }
         console.log(`${label}: ${batch.length} candidate(s) in view (${existing.size} already in database)`);
         for (const { name: candidateName, url: fullProfileUrl, id } of batch) {
-            if (successCount >= quota) break;
+            if (successCount >= quota || stopReason) break;
 
             const known = existing.get(id);
             // Already stored under this company: skip without opening the profile.
@@ -513,6 +736,11 @@ app.get('/', (c) => {
             <label><strong>Contact location:</strong></label>
             <select id="location">
                 ${Object.entries(LOCATIONS).map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}
+            </select>
+
+            <label><strong>Email finder (extension):</strong></label>
+            <select id="finder">
+                ${Object.entries(FINDERS).map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}
             </select>
 
             <label><strong>Contacts per company:</strong> <span id="perCompanyVal">1</span></label>
@@ -608,12 +836,13 @@ app.get('/', (c) => {
                             perCompany: total,
                             hrCount: hr,
                             role: role,
-                            location: document.getElementById('location').value
+                            location: document.getElementById('location').value,
+                            finder: document.getElementById('finder').value
                         })
                     });
                     const data = await response.json();
                     if (data.success) {
-                        document.getElementById('doneMsg').innerText = '🎉 Done: ' + data.count + ' lead(s) extracted (' + data.hr + ' HR, ' + data.relevant + ' relevant).';
+                        document.getElementById('doneMsg').innerText = (data.stopped ? '⚠️ Stopped early: ' + data.stopped + ' ' : '🎉 Done: ') + data.count + ' lead(s) extracted (' + data.hr + ' HR, ' + data.relevant + ' relevant).';
                         document.getElementById('downloadArea').style.display = 'flex';
                     } else {
                         alert(data.error || 'Extraction failed.');
@@ -644,13 +873,17 @@ app.post('/run', async (c) => {
     hrQuota = Math.min(Math.max(hrQuota, 0), perCompany);
     const relevantQuota = role ? perCompany - hrQuota : 0;
     const location = LOCATIONS[body.location] ? body.location : 'india';
+    emailFinder = FINDERS[body.finder] ? body.finder : 'both';
+    stopReason = null;
 
     globalExtractionResults = [];
     isRunning = true;
+    salesqlOutOfCredits = false;
+    apolloMissingLogged = false;
 
     let browser;
     let page; // "list tab": company search + people list, stays on the people page
-    let profilePage; // "profile tab": opens each profile for SalesQL
+    let profilePage; // "profile tab": opens each profile for SalesQL / Apollo (Apollo's side panel opens in it)
     try {
         // "current" table only ever holds the contacts from this run
         try {
@@ -667,7 +900,7 @@ app.post('/run', async (c) => {
             const build = (n) => encodeURIComponent(titles.slice(0, n).map((t) => `"${t}"`).join(' OR '));
             roleKeywordVariants = [...new Set([build(6), build(4), build(2)])];
         }
-        console.log(`Plan per company: ${hrQuota} HR + ${relevantQuota} relevant${role ? ` (role: ${role})` : ''}, location: ${LOCATIONS[location]}`);
+        console.log(`Plan per company: ${hrQuota} HR + ${relevantQuota} relevant${role ? ` (role: ${role})` : ''}, location: ${LOCATIONS[location]}, email finder: ${FINDERS[emailFinder]}`);
 
         console.log('🔌 Attaching to your running Chrome over CDP...');
         browser = await chromium.connectOverCDP(CDP_URL);
@@ -678,6 +911,7 @@ app.post('/run', async (c) => {
         profilePage = await context.newPage();
 
         for (const company of targetCompanies) {
+            if (stopReason) break;
             await page.bringToFront();
             // Ask the LLM to find the legit company page. If that can't be done for any reason
             // (Gemini down, no search results, no confident match), fall back to the old behaviour:
@@ -726,7 +960,7 @@ app.post('/run', async (c) => {
             }
 
             // Phase 2: role-relevant, non-HR contacts
-            if (relevantQuota > 0) {
+            if (relevantQuota > 0 && !stopReason) {
                 if (hrQuota > 0) await page.waitForTimeout(Math.random() * 5000 + 5000);
                 try {
                     await runPhaseForLocation({
@@ -742,7 +976,7 @@ app.post('/run', async (c) => {
                 }
             }
 
-            await page.waitForTimeout(Math.random() * 10000 + 15000);
+            if (!stopReason) await page.waitForTimeout(Math.random() * 10000 + 15000);
         }
 
         const hrDone = globalExtractionResults.filter((r) => r.Category === 'HR').length;
@@ -751,6 +985,7 @@ app.post('/run', async (c) => {
             count: globalExtractionResults.length,
             hr: hrDone,
             relevant: globalExtractionResults.length - hrDone,
+            stopped: stopReason,
         });
     } catch (err) {
         console.error('Fatal error:', err.message);
@@ -772,7 +1007,7 @@ app.get('/download-csv', (c) => {
     if (globalExtractionResults.length === 0) return c.text('No data available to download.', 400);
 
     try {
-        const parser = new Parser({ fields: ['Company', 'Category', 'Role', 'FullName', 'LinkedInProfile', 'EmailAddress', 'EmailType', 'EmailStatus', 'AllEmails'] });
+        const parser = new Parser({ fields: ['Company', 'Category', 'Role', 'FullName', 'LinkedInProfile', 'EmailAddress', 'EmailType', 'EmailStatus', 'AllEmails', 'Source'] });
         const csvData = parser.parse(globalExtractionResults);
 
         c.header('Content-Type', 'text/csv');
